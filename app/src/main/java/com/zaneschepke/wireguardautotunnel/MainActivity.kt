@@ -184,6 +184,8 @@ class MainActivity : AppCompatActivity() {
     private val databaseBackup: DatabaseBackup by inject()
 
     val viewModel by viewModel<SharedAppViewModel>()
+    // Never silently write plaintext if the picker outlives the activity holding the password.
+    private var backupRequested = false
     private var pendingBackupPassword: String? = null
 
     private val createBackupLauncher =
@@ -192,7 +194,9 @@ class MainActivity : AppCompatActivity() {
         ) { uri ->
             val password = pendingBackupPassword
             pendingBackupPassword = null
-            if (uri == null) {
+            val requested = backupRequested
+            backupRequested = false
+            if (uri == null || !requested) {
                 lifecycleScope.launch { showBackupResult(BackupWriteResult.Failed) }
                 return@registerForActivityResult
             }
@@ -861,12 +865,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun beginBackup(password: String?) {
-        pendingBackupPassword = password
         if (isRunningOnTv()) {
             lifecycleScope.launch {
                 showBackupResult(databaseBackup.backupTo(uri = null, password))
             }
         } else {
+            backupRequested = true
+            pendingBackupPassword = password
             createBackupLauncher.launch(databaseBackup.newBackupFileName())
         }
     }

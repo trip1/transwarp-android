@@ -29,7 +29,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import chat.warpsignal.nebmobile.Nebmobile
+import com.zaneschepke.wireguardautotunnel.MainActivity
 import com.zaneschepke.wireguardautotunnel.R
+import com.zaneschepke.wireguardautotunnel.domain.repository.DnsSettingsRepository
+import com.zaneschepke.wireguardautotunnel.ui.screens.settings.components.BackupEncryptionDialog
+import com.zaneschepke.wireguardautotunnel.util.network.MeshEnroll
 import com.zaneschepke.wireguardautotunnel.core.orchestration.DirectPaths
 import com.zaneschepke.wireguardautotunnel.ui.LocalNavController
 import com.zaneschepke.wireguardautotunnel.ui.navigation.Route
@@ -62,6 +66,26 @@ fun MeshScreen(viewModel: TunnelViewModel) {
     val scope = rememberCoroutineScope()
     val networkUtils: NetworkUtils = koinInject()
     val profile = remember(tunnel.nebulaProfile) { tunnel.nebulaProfile.takeIf { it.isNotEmpty() }?.let(Nebula::parse) }
+    val config = remember(tunnel) { if (profile == null) tunnel.getRunConfig() else null }
+    val routes = remember(tunnel) {
+        if (profile == null) config?.peers.orEmpty().flatMap { it.allowedIPs.orEmpty().split(',').map(String::trim) }
+        else buildList {
+            profile.network6?.let { add(it) }
+            if (profile.isClient) {
+                val run = profile.forRun(tunnel.isExitNode)
+                addAll(run.routes.map { it.cidr })
+                if (run.hasExit) add("::/0") // NebulaVpnService also captures v6 on exit
+            }
+        }
+    }
+    val expires = remember(tunnel.quickConfig) { MeshEnroll.header(tunnel.quickConfig, "Expires") }
+    val activity = context.activity() as? MainActivity
+    var backup by remember { mutableStateOf(false) }
+    if (backup) BackupEncryptionDialog(isRestore = false, encryptedOnly = true, onDismiss = { backup = false },
+        onConfirm = { _, password ->
+            backup = false
+            if (!password.isNullOrBlank()) activity?.beginBackup(password)
+        })
     val toast = { msg: String -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
 
     Column(
@@ -71,6 +95,42 @@ fun MeshScreen(viewModel: TunnelViewModel) {
     ) {
         if (dir == null) DescriptionText(stringResource(R.string.mesh_waiting), Modifier.padding(horizontal = 16.dp))
         val navController = LocalNavController.current
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            GroupLabel(stringResource(R.string.shields))
+            if (dir != null) {
+                DescriptionText(listOfNotNull(dir.profile.ifEmpty { "legacy" }, dir.selfIp,
+                    "LAN".takeIf { dir.selfLan }, "exit".takeIf { dir.selfExit }, "peers".takeIf { profile == null && dir.selfPeers },
+                    "admin".takeIf { dir.selfAdmin }, dir.adminUntil?.let { stringResource(R.string.shields_until, it) },
+                    dir.grants.joinToString(", ").ifEmpty { null }).joinToString(" · "))
+                if (dir.selfAdmin && dir.profile.isEmpty()) DescriptionText(stringResource(R.string.shields_permanent))
+                if (profile != null) DescriptionText(stringResource(R.string.shields_rules))
+            }
+            expires?.let { DescriptionText(stringResource(R.string.shields_expires, it)) }
+            if (profile == null) {
+                val repository = koinInject<DnsSettingsRepository>()
+                val settings by remember(repository) { repository.flow }.collectAsState(initial = null)
+                val dns = if (settings?.isGlobalTunnelConfigDnsEnabled == true) stringResource(R.string.shields_global)
+                    else config?.`interface`?.dns.orEmpty()
+                DescriptionText("DNS · $dns · ${settings?.tunnelDnsMode?.asString(context).orEmpty()}")
+            } else DescriptionText("DNS · " + if (profile.isClient) profile.dns else "—")
+            val v6 = routes.filter { ':' in it }
+            DescriptionText(stringResource(R.string.shields_routes,
+                stringResource(if (Nebula.DEFAULT_ROUTE in routes) R.string.shields_default else R.string.shields_split),
+                when {
+                    "::/0" in v6 || "0:0:0:0:0:0:0:0/0" in v6 -> stringResource(R.string.shields_v6_default)
+                    v6.isEmpty() -> stringResource(R.string.shields_v6_none)
+                    else -> v6.joinToString()
+                }))
+            DescriptionText(stringResource(R.string.shields_config_only))
+        }
+        SurfaceRow(title = stringResource(R.string.shields_recovery),
+            description = { DescriptionText(stringResource(R.string.shields_recovery_help)) },
+            onClick = {
+                scope.launch {
+                    if (activity != null && authenticate(activity, R.string.shields_recovery)) backup = true
+                    else toast(context.getString(R.string.admin_cancelled))
+                }
+            })
         // Phase 38: only for clients the hub marks admin (directory self.admin)
         if (dir?.selfAdmin == true) {
             SurfaceRow(

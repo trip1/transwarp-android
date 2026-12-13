@@ -4,10 +4,12 @@ import java.net.URLEncoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -30,8 +32,51 @@ object MeshAdmin {
         val groups: List<String>,
         val expiresAt: String?,
         val enrolled: Boolean,
+        val profile: String = "",
+        val grants: List<String> = emptyList(),
+        val adminUntil: String? = null,
     ) {
         val nebula: Boolean get() = kind == "nebula"
+    }
+
+    val fullProfiles = listOf("officer", "captain")
+    val profiles = listOf("crew", "civilian", "guest", "systems", "iot") + fullProfiles
+    val adminTtls = listOf("15m", "1h", "8h")
+
+    data class Shields(
+        val profile: String,
+        val grants: List<String> = emptyList(),
+        val adminTtl: String? = if (profile == "captain") "15m" else null,
+    ) {
+        val full get() = profile in fullProfiles
+        val exit get() = full || profile == "civilian"
+
+        fun create(dir: MeshDirectory.Directory, name: String, nebula: Boolean, ttl: String = "24h") = buildJsonObject {
+            require(name.isNotBlank() && ttl in TTLS && (profile != "guest" || ttl == "24h"))
+            put("name", name)
+            put("kind", if (nebula) "nebula" else "wireguard")
+            if (ttl != "never" || nebula) put("ttl", ttl)
+            fields(dir, nebula)
+        }.toString()
+
+        fun patch(dir: MeshDirectory.Directory, nebula: Boolean) = buildJsonObject { fields(dir, nebula) }.toString()
+
+        private fun JsonObjectBuilder.fields(dir: MeshDirectory.Directory, nebula: Boolean) {
+            require(dir.shields && dir.selfAdmin && profile in profiles && (!nebula || full))
+            require(if (profile == "captain") adminTtl in adminTtls else adminTtl == null)
+            require((!full || grants.isEmpty()) && grants.none { it.isBlank() })
+            put("profile", profile)
+            put("service_grants", JsonArray(grants.distinct().map(::JsonPrimitive)))
+            adminTtl?.let { put("admin_ttl", it) }
+        }
+    }
+
+    data class Event(val at: String, val actor: String, val method: String, val path: String, val status: Int)
+
+    fun parseAudit(json: String) = Json.parseToJsonElement(json).jsonObject.getValue("events").jsonArray.take(50).map {
+        val e = it.jsonObject
+        Event(e.s("at").orEmpty(), e.s("actor").orEmpty(), e.s("method").orEmpty(),
+            e.s("path").orEmpty().substringBefore('?').substringBefore('#'), e.getValue("status").jsonPrimitive.int)
     }
 
     data class Rule(val id: String, val from: String, val to: String, val proto: String, val port: String)
@@ -61,9 +106,6 @@ object MeshAdmin {
 
     val TTLS = listOf("24h", "7d", "30d", "90d", "never")
 
-    /** Guest QR: expires in 24 h, no LAN, exit or peers. */
-    fun guest(name: String, nebula: Boolean) = NewClient(name, nebula, ttl = "24h")
-
     fun patchJson(lan: Boolean, exit: Boolean, peers: Boolean?, groups: List<String>?): String = buildJsonObject {
         put("lan", lan)
         put("exit", exit)
@@ -91,7 +133,8 @@ object MeshAdmin {
         Client(it.s("name").orEmpty(), it.s("kind").orEmpty().ifEmpty { "wireguard" }, it.s("mesh_ip").orEmpty(),
             it.b("peers"), it.b("exit"), it.b("lan"), it.b("admin"),
             (it["groups"] as? JsonArray)?.map { g -> g.jsonPrimitive.content }.orEmpty(), it.s("expires_at"),
-            it.s("enrolled_at") != null)
+            it.s("enrolled_at") != null, it.s("profile").orEmpty(),
+            it.serviceGrants(), it.s("admin_until"))
     }.sortedBy { it.name }
 
     fun parseRules(json: String) = list(json).map {

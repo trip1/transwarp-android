@@ -1,6 +1,10 @@
 package com.zaneschepke.wireguardautotunnel
 
+import com.zaneschepke.wireguardautotunnel.data.backup.BackupArchive
+import com.zaneschepke.wireguardautotunnel.data.backup.BackupManifest
+import com.zaneschepke.wireguardautotunnel.data.backup.DecodedBackup
 import com.zaneschepke.wireguardautotunnel.util.network.MeshAdmin
+import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -12,6 +16,45 @@ import org.junit.Test
 
 class MeshAdminTest {
     private fun obj(s: String) = Json.parseToJsonElement(s).jsonObject
+
+    @Test
+    fun shieldsRequireExplicitSupportAndReplaceLegacyFlags() {
+        val old = MeshDirectory.parse("""{"self":{"admin":true}}""")
+        val hub = MeshDirectory.parse("""{"self":{"admin":true,"shields":true}}""")
+        val guest = MeshAdmin.Shields("guest", listOf("Home UI"))
+        assertTrue(runCatching { guest.create(old, "test", false) }.isFailure)
+        assertTrue(runCatching { guest.create(hub, "test", true) }.isFailure)
+        assertTrue(runCatching { guest.create(hub, "test", false, "7d") }.isFailure)
+        assertEquals(obj("""{"name":"test","kind":"wireguard","ttl":"24h","profile":"guest","service_grants":["Home UI"]}"""),
+            obj(guest.create(hub, "test", false)))
+        assertEquals(obj("""{"profile":"guest","service_grants":[]}"""),
+            obj(MeshAdmin.Shields("guest").patch(hub, false)))
+        assertEquals(obj("""{"profile":"captain","admin_ttl":"15m","service_grants":[]}"""),
+            obj(MeshAdmin.Shields("captain").patch(hub, false)))
+    }
+
+    @Test
+    fun permissionsAndHistoryStayScopedToTheHub() {
+        val row = """{"name":"fixture","profile":"crew","service_grants":["Media"],"admin_until":null,"shields":"true"}"""
+        val client = MeshAdmin.parseClients("[$row]").single()
+        val dir = MeshDirectory.parse("""{"self":$row}""")
+        assertEquals("crew", client.profile)
+        assertEquals(listOf("Media"), client.grants)
+        assertEquals(client.grants, dir.grants)
+        assertNull(dir.adminUntil)
+        assertFalse(dir.shields)
+        val hub = dir.copy(shields = true, selfAdmin = true)
+        for (p in listOf("iot", "crew", "guest", "systems", "civilian")) {
+            assertTrue(runCatching { MeshAdmin.Shields(p).patch(hub, true) }.isFailure)
+            assertTrue(runCatching { MeshAdmin.Shields(p, adminTtl = "1h").patch(hub, false) }.isFailure)
+        }
+        assertTrue(runCatching { MeshAdmin.Shields("unknown").patch(hub, false) }.isFailure)
+        assertTrue(runCatching { MeshAdmin.Shields("captain", adminTtl = "24h").patch(hub, false) }.isFailure)
+        assertEquals("/v1/mesh/admin/audit", MeshAdmin.path("audit"))
+        val event = MeshAdmin.parseAudit("""{"events":[{"at":"2026-01-01T00:00:00Z","actor":"fixture","method":"PATCH",
+            "path":"/clients/fixture?hidden=1","status":403,"code":"ignored"}]}""").single()
+        assertEquals(MeshAdmin.Event("2026-01-01T00:00:00Z", "fixture", "PATCH", "/clients/fixture", 403), event)
+    }
 
     @Test
     fun requestBuildingAndParsing() {
@@ -44,14 +87,13 @@ class MeshAdminTest {
     }
 
     @Test
-    fun guestPresetIs24hWithNoLanExitOrPeers() {
-        for (nebula in listOf(true, false)) {
-            val g = obj(MeshAdmin.guest("zz-guest-520", nebula).json())
-            assertEquals("24h", g["ttl"]!!.jsonPrimitive.content)
-            assertEquals("false", g["lan"]!!.jsonPrimitive.content)
-            assertEquals("false", g["exit"]!!.jsonPrimitive.content)
-            assertTrue(g["peers"] == null || g["peers"]!!.jsonPrimitive.content == "false")
-            assertNull(g["groups"])
-        }
+    fun recoveryArchiveRequiresThePassword() {
+        val fixture = java.nio.ByteBuffer.allocate(128).put("SQLite format 3\u0000".encodeToByteArray()).putInt(60, 1).array()
+        val out = java.io.ByteArrayOutputStream()
+        BackupArchive.write(out, fixture, BackupManifest("android", 1, "test", true), "fixture-passphrase")
+        fun restore(password: String?) = BackupArchive.read(out.toByteArray(), "fixture.zip", password, 1)
+        assertTrue(restore(null) is DecodedBackup.Invalid)
+        assertTrue(restore("wrong") is DecodedBackup.WrongPassword)
+        assertTrue(fixture.contentEquals((restore("fixture-passphrase") as DecodedBackup.Ok).database))
     }
 }

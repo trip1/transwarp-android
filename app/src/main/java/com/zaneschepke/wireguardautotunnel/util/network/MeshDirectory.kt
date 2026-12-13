@@ -4,11 +4,16 @@ import com.wgtunnel.parser.PeerSection
 import java.net.InetSocketAddress
 import java.net.Socket
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+
+internal fun JsonObject.serviceGrants() = (this["service_grants"] as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty()
 
 /** gofire mesh directory (`GET http://<hub mesh ip>:7453/v1/mesh/directory`, caller = WireGuard source IP). */
 object MeshDirectory {
@@ -42,11 +47,18 @@ object MeshDirectory {
         val wol: List<Wol> = emptyList(),
         /** Phase 38: the caller may use the hub's admin API ([MeshAdmin]). */
         val selfAdmin: Boolean = false,
+        val shields: Boolean = false,
+        val selfName: String = "",
+        val profile: String = "",
+        val grants: List<String> = emptyList(),
+        val adminUntil: String? = null,
+        val selfLan: Boolean = false,
+        val selfExit: Boolean = false,
     )
 
     fun parse(json: String): Directory {
         val o = Json.parseToJsonElement(json).jsonObject
-        fun JsonObject.s(k: String) = this[k]?.jsonPrimitive?.content.orEmpty()
+        fun JsonObject.s(k: String) = this[k]?.jsonPrimitive?.contentOrNull.orEmpty()
         val self = o["self"]?.jsonObject
         return Directory(
             self?.s("mesh_ip").orEmpty(),
@@ -62,7 +74,11 @@ object MeshDirectory {
             o["services"]?.jsonArray.orEmpty().map { it.jsonObject }.filter { it.s("url").startsWith("http") }
                 .map { Service(it.s("name"), it.s("url"), it.s("kind")) },
             o["wol"]?.jsonArray.orEmpty().map { it.jsonObject }.map { Wol(it.s("name")) },
-            self?.get("admin")?.jsonPrimitive?.booleanOrNull == true,
+            self?.get("admin") == JsonPrimitive(true),
+            self?.get("shields") == JsonPrimitive(true),
+            self?.s("name").orEmpty(), self?.s("profile").orEmpty(), self?.serviceGrants().orEmpty(),
+            self?.get("admin_until")?.jsonPrimitive?.contentOrNull,
+            self?.get("lan") == JsonPrimitive(true), self?.get("exit") == JsonPrimitive(true),
         )
     }
 

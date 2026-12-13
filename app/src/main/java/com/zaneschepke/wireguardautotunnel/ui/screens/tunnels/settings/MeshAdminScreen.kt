@@ -69,6 +69,8 @@ import com.zaneschepke.wireguardautotunnel.ui.common.textbox.ConfigurationTextBo
 import com.zaneschepke.wireguardautotunnel.ui.screens.tunnels.settings.config.components.createQrOptions
 import com.zaneschepke.wireguardautotunnel.util.extensions.setScreenBrightness
 import com.zaneschepke.wireguardautotunnel.util.network.MeshAdmin
+import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
+import com.zaneschepke.wireguardautotunnel.util.network.MeshEnroll
 import com.zaneschepke.wireguardautotunnel.viewmodel.TunnelViewModel
 import io.github.alexzhirkevich.qrose.rememberQrCodePainter
 import kotlin.coroutines.resume
@@ -80,11 +82,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.orbitmvi.orbit.compose.collectAsState
 
-private tailrec fun Context.activity(): FragmentActivity? =
+internal tailrec fun Context.activity(): FragmentActivity? =
     this as? FragmentActivity ?: (this as? ContextWrapper)?.baseContext?.activity()
 
 /** BiometricPrompt (fingerprint/face or the device PIN/pattern); false if cancelled or no screen lock is set. */
-private suspend fun authenticate(activity: FragmentActivity): Boolean {
+internal suspend fun authenticate(activity: FragmentActivity, title: Int = R.string.admin_confirm): Boolean {
     val auth = BIOMETRIC_WEAK or DEVICE_CREDENTIAL
     if (BiometricManager.from(activity).canAuthenticate(auth) != BiometricManager.BIOMETRIC_SUCCESS) return false
     return suspendCancellableCoroutine { cont ->
@@ -93,7 +95,7 @@ private suspend fun authenticate(activity: FragmentActivity): Boolean {
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) { if (cont.isActive) cont.resume(false) }
         })
         prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
-            .setTitle(activity.getString(R.string.admin_confirm))
+            .setTitle(activity.getString(title))
             .setAllowedAuthenticators(auth)
             .build())
         cont.invokeOnCancellation { prompt.cancelAuthentication() }
@@ -106,6 +108,13 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
     val uiState by viewModel.collectAsState()
     val tunnel = uiState.tunnel ?: return
     val hub = remember(tunnel) { DirectPaths.hubOf(tunnel) } ?: return
+    val dir = DirectPaths.directories.collectAsState().value[tunnel.id]
+    if (dir?.selfAdmin != true) {
+        DescriptionText(stringResource(R.string.shields_admin_off), Modifier.padding(16.dp))
+        return
+    }
+    val self = remember(tunnel.quickConfig) { MeshEnroll.header(tunnel.quickConfig, "Name") }
+    fun isSelf(c: MeshAdmin.Client) = c.name == self || c.name == dir.selfName || (c.meshIp.isNotEmpty() && c.meshIp == dir.selfIp)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val toast = { msg: String -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
@@ -115,7 +124,7 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
     var clients by remember { mutableStateOf(emptyList<MeshAdmin.Client>()) }
     var rules by remember { mutableStateOf(emptyList<MeshAdmin.Rule>()) }
     var wol by remember { mutableStateOf(emptyList<MeshAdmin.WolHost>()) }
-    var services by remember { mutableStateOf(emptyList<Pair<com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory.Service, Boolean>>()) }
+    var services by remember { mutableStateOf(emptyList<Pair<MeshDirectory.Service, Boolean>>()) }
     // (client name, join code): held only in composition state, shown as a QR, never logged
     var code by remember { mutableStateOf<Pair<String, String>?>(null) }
     var adding by remember { mutableStateOf(false) }
@@ -127,7 +136,8 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
     var partyCodes by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
     var partyForm by remember { mutableStateOf(false) }
 
-    LaunchedEffect(refresh) {
+    var history by remember { mutableStateOf<List<MeshAdmin.Event>?>(null) }
+    LaunchedEffect(refresh, dir.shields) {
         val errs = mutableListOf<String>()
         withContext(Dispatchers.IO) {
             coroutineScope {
@@ -135,9 +145,13 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
                 val rJob = async { runCatching { MeshAdmin.parseRules(MeshAdmin.call(hub, "GET", MeshAdmin.path("nebula", "rules"))) } }
                 val wJob = async { runCatching { MeshAdmin.parseWol(MeshAdmin.call(hub, "GET", MeshAdmin.path("wol-hosts"))) } }
                 val sJob = async { runCatching { MeshAdmin.parseServices(MeshAdmin.call(hub, "GET", MeshAdmin.path("services"))) } }
+                val audit = if (dir.shields) async { runCatching {
+                    MeshAdmin.parseAudit(MeshAdmin.call(hub, "GET", MeshAdmin.path("audit")))
+                } } else null
                 cJob.await().onSuccess { clients = it }.onFailure { errs += it.message.orEmpty() }
                 rJob.await().onSuccess { rules = it }.onFailure { errs += it.message.orEmpty() }
                 wJob.await().onSuccess { wol = it }.onFailure { errs += it.message.orEmpty() }
+                history = audit?.await()?.getOrNull()
                 sJob.await().onSuccess { services = it }.onFailure { errs += it.message.orEmpty() }
             }
         }
@@ -145,7 +159,7 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
     }
 
     /** Screen lock first, then the call; a returned join code opens the QR dialog. */
-    fun mutate(method: String, path: String, json: String? = null, codeFor: String? = null) {
+    fun mutate(method: String, path: String, json: String? = null, codeFor: String? = null, profileChange: Boolean = false) {
         val activity = context.activity() ?: return
         scope.launch {
             if (!authenticate(activity)) {
@@ -154,8 +168,20 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
                         R.string.admin_cancelled else R.string.admin_need_lock))
                 return@launch
             }
-            withContext(Dispatchers.IO) { runCatching { MeshAdmin.call(hub, method, path, json) } }
-                .onSuccess { body -> if (codeFor != null) runCatching { code = codeFor to MeshAdmin.codeOf(body) } }
+            withContext(Dispatchers.IO) { runCatching {
+                if (profileChange) {
+                    val fresh = MeshDirectory.fetch(hub)
+                    check(fresh.shields && fresh.selfAdmin && fresh.selfIp == dir.selfIp && fresh.selfName == dir.selfName) {
+                        context.getString(R.string.shields_admin_off)
+                    }
+                }
+                val body = MeshAdmin.call(hub, method, path, json)
+                codeFor?.let { it to MeshAdmin.codeOf(body) }
+            } }
+                .onSuccess { result ->
+                    code = result
+                    if (profileChange && codeFor == null) toast(context.getString(R.string.shields_renew_hint))
+                }
                 .onFailure { toast(context.getString(R.string.mesh_failed, it.message.orEmpty())) }
             refresh++
         }
@@ -189,7 +215,7 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
             val tracked = Party.decode(dataStore.getFromStore(PARTY_KEY))
             val left = withContext(Dispatchers.IO) {
                 runCatching {
-                    val onHub = MeshAdmin.parseClients(MeshAdmin.call(hub, "GET", MeshAdmin.path("clients"))).map { it.name }
+                    val onHub = MeshAdmin.parseClients(MeshAdmin.call(hub, "GET", MeshAdmin.path("clients"))).filterNot(::isSelf).map { it.name }
                     Party.revokeList(tracked, onHub).filter { n -> runCatching { MeshAdmin.call(hub, "DELETE", MeshAdmin.path("clients", n)) }.isFailure }
                 }
             }.onFailure { toast(context.getString(R.string.mesh_failed, it.message.orEmpty())) }.getOrDefault(tracked)
@@ -217,22 +243,28 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
                     title = stringResource(R.string.party_end), description = { DescriptionText(tracked.joinToString(", ")) },
                     onClick = { endParty() })
             }
+            DescriptionText(stringResource(R.string.shields_party), Modifier.padding(horizontal = 16.dp))
             DescriptionText(stringResource(R.string.party_help), Modifier.padding(horizontal = 16.dp))
         }
         error?.let { DescriptionText(stringResource(R.string.mesh_failed, it), Modifier.padding(horizontal = 16.dp)) }
         Column {
+            GroupLabel(stringResource(R.string.shields), modifier = Modifier.padding(horizontal = 16.dp))
+            DescriptionText(stringResource(if (dir.shields) R.string.shields_help else R.string.shields_old), Modifier.padding(horizontal = 16.dp))
             GroupLabel(stringResource(R.string.admin_clients), modifier = Modifier.padding(horizontal = 16.dp))
             clients.forEach { c ->
                 SurfaceRow(
                     leading = { Icon(Icons.Outlined.Person, contentDescription = null) },
                     title = c.name,
                     description = {
-                        DescriptionText(listOfNotNull(c.kind, c.meshIp, "lan".takeIf { c.lan }, "exit".takeIf { c.exit },
-                            "peers".takeIf { c.peers }, "admin".takeIf { c.admin }, c.groups.joinToString(",").ifEmpty { null },
-                            c.expiresAt?.take(10)?.let { "exp $it" }, stringResource(R.string.admin_not_enrolled).takeIf { !c.enrolled },
+                        DescriptionText(listOfNotNull(c.kind, c.meshIp, c.profile.ifEmpty { "legacy" },
+                            c.grants.joinToString(", ").ifEmpty { null }, c.adminUntil?.let { stringResource(R.string.shields_until, it) },
+                            stringResource(R.string.shields_permanent).takeIf { c.profile.isEmpty() && c.admin },
+                            stringResource(R.string.shields_self).takeIf { isSelf(c) }, "lan".takeIf { c.lan }, "exit".takeIf { c.exit },
+                            "peers".takeIf { !c.nebula && c.peers }, "admin".takeIf { c.admin }, c.groups.joinToString(",").ifEmpty { null },
+                            c.expiresAt?.let { "exp $it" }, stringResource(R.string.admin_not_enrolled).takeIf { !c.enrolled },
                         ).joinToString(" · "))
                     },
-                    onClick = { editing = c },
+                    onClick = if (isSelf(c)) null else { { editing = c } },
                 )
             }
             AddRow(stringResource(R.string.admin_add_client)) { adding = true }
@@ -256,17 +288,36 @@ fun MeshAdminScreen(viewModel: TunnelViewModel) {
             }
             AddRow(stringResource(R.string.admin_add_service)) { form = "service" }
         }
+        if (dir.shields) Column {
+            GroupLabel(stringResource(R.string.shields_history), modifier = Modifier.padding(horizontal = 16.dp))
+            TextButton(onClick = { refresh++ }) { Text(stringResource(R.string.shields_refresh)) }
+            if (history.isNullOrEmpty()) DescriptionText(stringResource(
+                if (history == null) R.string.shields_unavailable else R.string.shields_no_changes), Modifier.padding(horizontal = 16.dp))
+            history.orEmpty().forEach { e ->
+                SurfaceRow(title = "${e.actor} · ${e.status}", description = {
+                    DescriptionText("${e.at}\n${e.method} ${e.path}")
+                })
+            }
+        }
     }
 
-    if (adding) AddClientDialog(onDismiss = { adding = false }) { nc ->
-        adding = false
-        mutate("POST", MeshAdmin.path("clients"), nc.json(), codeFor = nc.name)
-    }
-    editing?.let { c ->
-        EditClientDialog(c, onDismiss = { editing = null },
-            onSave = { json -> editing = null; mutate("PATCH", MeshAdmin.path("clients", c.name), json) },
-            onRenew = { editing = null; mutate("POST", MeshAdmin.path("clients", c.name, "renew"), "{}", codeFor = c.name) },
-            onRevoke = { editing = null; mutate("DELETE", MeshAdmin.path("clients", c.name)) })
+    if (adding || editing != null) {
+        val c = editing
+        fun close() { adding = false; editing = null }
+        ClientDialog(dir, c, services.map { it.first }, onDismiss = { close() },
+            onSave = { name, json, shields ->
+                close()
+                if (c == null) mutate("POST", MeshAdmin.path("clients"), json, name, shields)
+                else if (!isSelf(c)) mutate("PATCH", MeshAdmin.path("clients", c.name), json, profileChange = shields)
+            },
+            onRenew = {
+                close()
+                if (c != null && !isSelf(c)) mutate("POST", MeshAdmin.path("clients", c.name, "renew"), "{}", codeFor = c.name)
+            },
+            onRevoke = {
+                close()
+                if (c != null && !isSelf(c)) mutate("DELETE", MeshAdmin.path("clients", c.name))
+            })
     }
     form?.let { kind ->
         val (title, fields) = when (kind) {
@@ -312,6 +363,7 @@ private fun PartyDialog(onDismiss: () -> Unit, onStart: (List<String>, String) -
                         onDismiss = { ttlOpen = false }, modifier = Modifier.clickable { ttlOpen = true }.padding(4.dp),
                         optionToString = { it.orEmpty() })
                 }
+                DescriptionText(stringResource(R.string.shields_party))
                 DescriptionText(names.joinToString(", "))
             }
         },
@@ -348,75 +400,132 @@ private fun SwitchLine(label: String, checked: Boolean, onChange: (Boolean) -> U
 private fun groupsOf(s: String) = s.split(',').map { it.trim() }.filter { it.isNotEmpty() }
 
 @Composable
-private fun AddClientDialog(onDismiss: () -> Unit, onCreate: (MeshAdmin.NewClient) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var nebula by remember { mutableStateOf(true) }
-    var lan by remember { mutableStateOf(false) }
-    var exit by remember { mutableStateOf(false) }
-    var peers by remember { mutableStateOf(false) }
-    var groups by remember { mutableStateOf("") }
-    var ttl by remember { mutableStateOf("90d") }
-    var ttlOpen by remember { mutableStateOf(false) }
-    InfoDialog(
-        onDismiss = onDismiss,
-        title = stringResource(R.string.admin_add_client),
-        body = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ConfigurationTextBox(value = name, label = stringResource(R.string.name), hint = "guest-phone",
-                    onValueChange = { name = it.trim().lowercase() })
-                SwitchLine(stringResource(R.string.admin_nebula), nebula) { nebula = it }
-                SwitchLine(stringResource(R.string.admin_lan), lan) { lan = it }
-                SwitchLine(stringResource(R.string.admin_exit), exit) { exit = it }
-                if (!nebula) SwitchLine(stringResource(R.string.admin_peers), peers) { peers = it }
-                if (nebula) ConfigurationTextBox(value = groups, label = stringResource(R.string.admin_groups), hint = "laptops",
-                    onValueChange = { groups = it })
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.admin_ttl) + "  ")
-                    DropdownSelector(ttl, MeshAdmin.TTLS, onValueSelected = { ttl = it ?: "90d" }, isExpanded = ttlOpen,
-                        onDismiss = { ttlOpen = false }, modifier = Modifier.clickable { ttlOpen = true }.padding(4.dp),
-                        optionToString = { it.orEmpty() })
-                }
-                TextButton(onClick = { onCreate(MeshAdmin.guest(name, nebula)) }, enabled = name.isNotEmpty()) {
-                    Text(stringResource(R.string.admin_guest))
-                }
-            }
-        },
-        confirmText = stringResource(R.string.admin_create),
-        confirmEnabled = name.isNotEmpty(),
-        onAttest = { onCreate(MeshAdmin.NewClient(name, nebula, lan, exit, peers && !nebula, groupsOf(groups), ttl)) },
-    )
+private fun Choice(label: String, value: String, options: List<String>, select: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f))
+        DropdownSelector(value, options, onValueSelected = { if (it != null) select(it) }, isExpanded = open,
+            onDismiss = { open = false }, modifier = Modifier.clickable { open = true }.padding(8.dp),
+            optionToString = { it.orEmpty() })
+    }
 }
 
 @Composable
-private fun EditClientDialog(
-    c: MeshAdmin.Client,
+private fun ClientDialog(
+    dir: MeshDirectory.Directory,
+    c: MeshAdmin.Client?,
+    services: List<MeshDirectory.Service>,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
+    onSave: (String, String, Boolean) -> Unit,
     onRenew: () -> Unit,
     onRevoke: () -> Unit,
 ) {
-    var lan by remember { mutableStateOf(c.lan) }
-    var exit by remember { mutableStateOf(c.exit) }
-    var peers by remember { mutableStateOf(c.peers) }
-    var groups by remember { mutableStateOf(c.groups.joinToString(",")) }
+    var name by remember { mutableStateOf(c?.name.orEmpty()) }
+    var nebula by remember { mutableStateOf(c?.nebula ?: false) }
+    var lan by remember { mutableStateOf(c?.lan == true) }
+    var exit by remember { mutableStateOf(c?.exit == true) }
+    var peers by remember { mutableStateOf(c?.peers == true) }
+    var groups by remember { mutableStateOf(c?.groups.orEmpty().joinToString(",")) }
+    var ttl by remember { mutableStateOf("90d") }
+    var profile by remember { mutableStateOf(c?.profile ?: if (dir.shields) "crew" else "") }
+    var grants by remember { mutableStateOf(c?.grants.orEmpty()) }
+    var adminTtl by remember { mutableStateOf(MeshAdmin.adminTtls.first()) }
+    var review by remember { mutableStateOf(false) }
+    var revoke by remember { mutableStateOf(false) }
+    val legacy = profile.isEmpty()
+    val full = profile in MeshAdmin.fullProfiles
+    val policy = MeshAdmin.Shields(profile, if (full) emptyList() else grants, adminTtl.takeIf { profile == "captain" })
+    val duration = if (profile == "guest") "24h" else ttl
+    val valid = if (legacy) c?.profile.orEmpty().isEmpty() && (c != null || !dir.shields)
+        else dir.shields && profile in MeshAdmin.profiles && (!nebula || full)
+    val saveLabel = stringResource(if (c == null) R.string.admin_create else R.string.save)
+    if (revoke) {
+        InfoDialog(onDismiss = { revoke = false }, title = name,
+            body = { DescriptionText(stringResource(R.string.shields_revoke)) },
+            confirmText = stringResource(R.string.admin_revoke), onAttest = onRevoke)
+        return
+    }
     InfoDialog(
-        onDismiss = onDismiss,
-        title = c.name,
+        onDismiss = { if (review) review = false else onDismiss() },
+        title = if (review) name else c?.name ?: stringResource(R.string.admin_add_client),
         body = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SwitchLine(stringResource(R.string.admin_lan), lan) { lan = it }
-                SwitchLine(stringResource(R.string.admin_exit), exit) { exit = it }
-                if (!c.nebula) SwitchLine(stringResource(R.string.admin_peers), peers) { peers = it }
-                if (c.nebula) ConfigurationTextBox(value = groups, label = stringResource(R.string.admin_groups), hint = "laptops",
-                    onValueChange = { groups = it })
-                Row {
-                    TextButton(onClick = onRenew) { Text(stringResource(R.string.admin_renew)) }
-                    TextButton(onClick = onRevoke) { Text(stringResource(R.string.admin_revoke), color = MaterialTheme.colorScheme.error) }
+                if (c?.admin == true && c.profile.isEmpty()) {
+                    Text(stringResource(R.string.shields_permanent), color = MaterialTheme.colorScheme.error)
+                }
+                if (review) {
+                    Text("${c?.profile?.ifEmpty { "legacy" }?.plus(" → ").orEmpty()}$profile · ${if (nebula) "Nebula" else "WireGuard"}")
+                    DescriptionText(stringResource(if (full) R.string.shields_all else R.string.shields_limited))
+                    if (!full) {
+                        if (policy.grants.isEmpty()) Text(stringResource(R.string.shields_none))
+                        policy.grants.forEach { grant ->
+                            Text(grant)
+                            DescriptionText(services.firstOrNull { it.name == grant }?.url ?: stringResource(R.string.shields_unavailable))
+                        }
+                    }
+                    DescriptionText(stringResource(if (policy.exit) R.string.shields_exit else R.string.shields_no_exit))
+                    DescriptionText(stringResource(when {
+                        nebula -> R.string.shields_rules
+                        full -> R.string.shields_peers
+                        else -> R.string.shields_no_peers
+                    }))
+                    DescriptionText(if (policy.adminTtl != null) stringResource(R.string.shields_captain, adminTtl)
+                        else stringResource(R.string.shields_no_admin))
+                    if (c == null) Text(stringResource(R.string.admin_ttl) + ": $duration")
+                    if (profile == "guest") DescriptionText(stringResource(R.string.shields_guest))
+                    if (c != null) DescriptionText(stringResource(R.string.shields_renew_hint))
+                } else {
+                    if (c == null) ConfigurationTextBox(value = name, label = stringResource(R.string.name), hint = "guest-phone",
+                        onValueChange = { name = it.trim().lowercase() })
+                    if (dir.shields) {
+                        Choice(stringResource(R.string.shields_profile), profile.ifEmpty { "legacy" },
+                            if (c?.nebula == true) MeshAdmin.fullProfiles else MeshAdmin.profiles) {
+                            profile = it
+                            if (c == null && it !in MeshAdmin.fullProfiles) nebula = false
+                        }
+                    }
+                    if (c == null && (legacy || full)) SwitchLine(stringResource(R.string.admin_nebula), nebula) { nebula = it }
+                    if (!valid) Text(stringResource(R.string.shields_unknown), color = MaterialTheme.colorScheme.error)
+                    else if (legacy) {
+                        SwitchLine(stringResource(R.string.admin_lan), lan) { lan = it }
+                        SwitchLine(stringResource(R.string.admin_exit), exit) { exit = it }
+                        if (!nebula) SwitchLine(stringResource(R.string.admin_peers), peers) { peers = it }
+                        if (nebula) {
+                            DescriptionText(stringResource(R.string.shields_rules))
+                            ConfigurationTextBox(value = groups, label = stringResource(R.string.admin_groups), hint = "laptops",
+                                onValueChange = { groups = it })
+                        }
+                    } else if (profile == "captain") {
+                        Choice(stringResource(R.string.shields_window), adminTtl, MeshAdmin.adminTtls) { adminTtl = it }
+                    } else if (!full) {
+                        DescriptionText(stringResource(R.string.shields_limited))
+                        (services.map { it.name } + grants).distinct().forEach { service ->
+                            SwitchLine(service, service in grants) { grants = if (it) grants + service else grants - service }
+                            DescriptionText(services.firstOrNull { it.name == service }?.url ?: stringResource(R.string.shields_unavailable))
+                        }
+                    }
+                    if (c == null && profile != "guest") Choice(stringResource(R.string.admin_ttl), ttl, MeshAdmin.TTLS) { ttl = it }
+                    if (profile == "guest") DescriptionText(stringResource(R.string.shields_guest))
+                    if (c != null) {
+                        DescriptionText(stringResource(R.string.shields_renew))
+                        Row {
+                            TextButton(onClick = onRenew) { Text(stringResource(R.string.admin_renew)) }
+                            TextButton(onClick = { revoke = true }) { Text(stringResource(R.string.admin_revoke), color = MaterialTheme.colorScheme.error) }
+                        }
+                    }
                 }
             }
         },
-        confirmText = stringResource(R.string.save),
-        onAttest = { onSave(MeshAdmin.patchJson(lan, exit, peers.takeIf { !c.nebula }, groupsOf(groups).takeIf { c.nebula })) },
+        confirmText = if (legacy || review) saveLabel else stringResource(R.string.shields_preview),
+        confirmEnabled = name.isNotBlank() && valid && (full || grants.none { it.isBlank() }),
+        onAttest = {
+            when {
+                !legacy && !review -> review = true
+                !legacy -> onSave(name, if (c == null) policy.create(dir, name, nebula, duration) else policy.patch(dir, nebula), true)
+                c == null -> onSave(name, MeshAdmin.NewClient(name, nebula, lan, exit, peers && !nebula, groupsOf(groups), ttl).json(), false)
+                else -> onSave(name, MeshAdmin.patchJson(lan, exit, peers.takeIf { !nebula }, groupsOf(groups).takeIf { nebula }), false)
+            }
+        },
     )
 }
 

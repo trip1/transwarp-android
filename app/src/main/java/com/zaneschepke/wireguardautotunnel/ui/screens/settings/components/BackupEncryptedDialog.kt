@@ -25,8 +25,9 @@ fun BackupEncryptionDialog(
     isRestore: Boolean,
     onConfirm: (encrypt: Boolean, password: String?) -> Unit,
     onDismiss: () -> Unit,
+    encryptedOnly: Boolean = false,
 ) {
-    var encrypt by remember { mutableStateOf(false) }
+    var encrypt by remember(encryptedOnly) { mutableStateOf(encryptedOnly) }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var showPasswordError by remember { mutableStateOf(false) }
@@ -70,7 +71,7 @@ fun BackupEncryptionDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(stringResource(R.string.encrypted))
-                    ThemedSwitch(checked = encrypt, onClick = { encrypt = it })
+                    if (!encryptedOnly) ThemedSwitch(checked = encrypt, onClick = { encrypt = it })
                 }
 
                 if (encrypt) {
