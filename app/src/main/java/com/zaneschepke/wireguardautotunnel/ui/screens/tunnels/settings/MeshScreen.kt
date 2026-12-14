@@ -101,9 +101,10 @@ fun MeshScreen(viewModel: TunnelViewModel) {
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
     ) {
         SmartRoutingPanel(tunnel, coordinator, active, dir.takeIf { uiState.isRunning })
-        key(tunnel) { AdaptivePanel(tunnel, coordinator, uiState.isRunning) }
-        key(tunnel, uiState.isRunning) { CargoPanel(tunnel, coordinator, uiState.isRunning) }
+        // Keep one tunnel group: replacing Cargo between duplicate sibling keys can crash Compose on VPN restart.
         key(tunnel) {
+            AdaptivePanel(tunnel, coordinator, uiState.isRunning)
+            key(uiState.isRunning) { CargoPanel(tunnel, coordinator, uiState.isRunning) }
             AstrometricsPanel(uiState, coordinator.routing, hub, profile?.addresses ?: config?.`interface`?.address,
                 if (profile != null) Nebula.MTU else config?.`interface`?.mtu, routes)
         }
