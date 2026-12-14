@@ -17,7 +17,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 
 class MeshBridge(
-    private val hub: String,
+    internal val hub: String,
     private val fetch: (String) -> Directory = MeshDirectory::fetch,
     private val wake: (String, Wol) -> Unit = MeshDirectory::wake,
     private val get: (String) -> String = { MeshDirectory.request(hub, "GET", it) },
@@ -41,16 +41,21 @@ class MeshBridge(
         val dir = directory().also(update)
         if (!allowed(dir)) return false
         if (host == null) return true
+        return waitFor(dir, service, host, sendWake = true) { allowed(it.also(update)) }
+    }
+
+    internal suspend fun waitFor(dir: Directory, service: Service, host: Wol?, sendWake: Boolean,
+        allowed: (Directory) -> Boolean): Boolean {
         return withTimeoutOrNull(60_000) {
-            withContext(Dispatchers.IO) { wake(hub, host) }
+            if (host != null && sendWake) withContext(Dispatchers.IO) { wake(hub, host) }
             while (true) {
                 when (withContext(Dispatchers.IO) { stats(dir, service.name) }.services[service.name]?.state) {
                     "up" -> break
-                    "down" -> delay(3_000)
+                    "down" -> if (host == null) return@withTimeoutOrNull false else delay(3_000)
                     else -> return@withTimeoutOrNull false
                 }
             }
-            allowed(directory().also(update))
+            allowed(directory())
         } ?: false
     }
 

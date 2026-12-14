@@ -164,6 +164,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
             // Overlay addresses can repeat across hubs; bind preferences to the hub key/CA too.
             val identity = profile?.caPem ?: config?.peers?.firstOrNull()?.publicKey ?: tunnel.id.toString()
             key(identity, fresh) {
+                if (uiState.isRunning) EngineeringPanel(hub, dir)
                 BridgePanel(hub, identity, fresh)
             }
         }
