@@ -8,6 +8,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AstrometricsTest {
+    @Test fun lanNeedsConfirmedPrefixAndFreshRemote() {
+        val lan = listOf("10.0.0.0/24", "fd00::/64")
+        assertEquals("direct LAN · UDP", Astrometrics.path(true, "10.0.0.5:4242", true, null, lan))
+        assertEquals("direct LAN · UDP", Astrometrics.path(true, "[fd00::2]:4242", true, null, lan))
+        assertEquals("unknown", Astrometrics.path(true, "10.0.1.5:4242", true, null, lan))
+        assertEquals("unknown", Astrometrics.path(false, "10.0.0.5:4242", true, null, lan))
+    }
+
+    @Test fun nebulaNeedsAnObservedPath() {
+        fun path(endpoint: String) = Astrometrics.path(true, endpoint, true, null)
+        assertEquals("direct WAN · UDP", path("8.8.8.8:4242"))
+        assertEquals("direct WAN · UDP", path("[2606:4700:4700::1111]:4242"))
+        for (value in listOf("10.0.0.5:4242", "100.64.1.2:4242", "host:1234", "8.8.8.8:8/foo", "relay invalid", "[fe80::1]:4242"))
+            assertEquals("unknown", path(value))
+    }
+
     @Test fun pathNeedsFreshEvidence() {
         val peer = "192.0.2.1:443"
         assertEquals("unknown", Astrometrics.path(false, peer, false, "HTTPS"))

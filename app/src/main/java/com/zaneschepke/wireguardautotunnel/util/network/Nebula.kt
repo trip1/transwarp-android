@@ -5,6 +5,11 @@ import com.wgtunnel.parser.ActivePeer
 import com.wgtunnel.parser.InterfaceSection
 import java.util.Base64
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -18,6 +23,11 @@ import kotlinx.serialization.json.putJsonObject
 
 /** gofire's Nebula profile (enroll response `nebula`, contract section 2) and its rendering into a Nebula config. */
 object Nebula {
+    // Keep disconnects through debounce so they cancel a pending refresh.
+    @OptIn(kotlinx.coroutines.FlowPreview::class)
+    internal fun <T : Any> underlayChanges(networks: Flow<T?>) =
+        networks.distinctUntilChanged().drop(1).debounce(750).filterNotNull()
+
     /**
      * Every Nebmobile call runs on this one thread. The WireGuard backend is a second Go runtime in the process;
      * calling Nebula from pooled IO threads that also run WireGuard's JNI crashed it ("unexpected return pc for
@@ -49,8 +59,10 @@ object Nebula {
         val role: String = ROLE_CLIENT,
         /** Overlay IPv6 (gofire Phase 33, v2 certs), e.g. fdee:6e65:6275:6c61::c8:6/64; "" on a v1-only cert. */
         val ip6: String = "",
-        /** Underlay ranges Nebula prefers when two members share a LAN (gofire Phase 34). */
+        /** Legacy enrollment hints round-trip unchanged; they do not establish LAN membership. */
         @SerialName("preferred_ranges") val preferredRanges: List<String> = emptyList(),
+        /** Runtime only: never restore a previous network's trust from enrollment or disk. */
+        @kotlinx.serialization.Transient internal val homeLan: List<String> = emptyList(),
         /** Phase 35: this member's Nebula firewall.inbound, verbatim; empty = allow all. */
         @SerialName("firewall_inbound") val firewallInbound: List<JsonObject> = emptyList(),
         /** Phase 35: exits an exit client may pick (the hub first). */
@@ -72,6 +84,8 @@ object Nebula {
         fun forRun(fullWarp: Boolean): Profile =
             if (!fullWarp) copy(routes = routes.filter { it.cidr != DEFAULT_ROUTE })
             else exitIp?.let { ip -> copy(routes = routes.map { if (it.cidr == DEFAULT_ROUTE) it.copy(via = ip) else it }) } ?: this
+
+        internal fun forNetwork(trusted: Boolean) = if (trusted || homeLan.isEmpty()) this else copy(homeLan = emptyList())
 
         /** The picked exit's ip while gofire still offers it, else null (= the profile's own route, the hub). */
         val exitIp: String? get() = exitVia.takeIf { v -> v.isNotEmpty() && exits.any { it.ip == v } }
@@ -183,7 +197,7 @@ object Nebula {
                     if (p.ip6.isNotBlank()) put("initiating_version", 2)
                     put("disconnect_invalid", true)
                 }
-                if (p.preferredRanges.isNotEmpty()) putJsonArray("preferred_ranges") { p.preferredRanges.forEach { add(it) } }
+                if (p.homeLan.isNotEmpty()) putJsonArray("preferred_ranges") { p.homeLan.forEach { add(it) } }
                 putJsonObject("static_host_map") {
                     p.lighthouses.forEach { lh -> putJsonArray(lh.ip) { lh.endpoints.forEach { add(it) } } }
                 }

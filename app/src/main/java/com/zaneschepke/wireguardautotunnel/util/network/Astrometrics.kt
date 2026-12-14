@@ -9,16 +9,34 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 
 object Astrometrics {
-    fun path(fresh: Boolean, endpoint: String?, nebula: Boolean, route: String?): String {
+    private val globalV6 = Prefix("2000::/3", false)
+    private val nonWan = listOf(
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+        "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+        "224.0.0.0/3", "2001:db8::/32", "3fff::/20",
+    ).map { Prefix(it, false) }
+
+    private fun literal(ip: String) = runCatching { Prefix(ip + if (':' in ip) "/128" else "/32", false) }.getOrNull()
+
+    fun path(fresh: Boolean, endpoint: String?, nebula: Boolean, route: String?, homeLan: List<String> = emptyList()): String {
         if (!fresh || endpoint.isNullOrBlank()) return "unknown"
         if (nebula && endpoint.startsWith("relay "))
-            return if (endpoint.removePrefix("relay ").isBlank()) "unknown" else "relay · UDP"
+            return if (literal(endpoint.removePrefix("relay ")) == null) "unknown" else "relay · UDP"
         val address = runCatching { java.net.URI("udp://$endpoint") }.getOrNull() ?: return "unknown"
         val host = address.host ?: return "unknown"
         return when {
             address.port !in 1..65535 -> "unknown"
             host == "127.0.0.1" && !nebula && route == "HTTPS" -> "relay · WebSocket"
             host.startsWith("127.") || host in listOf("[::1]", "localhost", "0.0.0.0", "[::]") -> "unknown"
+            nebula -> {
+                if (endpoint != "$host:${address.port}") return "unknown"
+                val ip = literal(host.removeSurrounding("[", "]")) ?: return "unknown"
+                when {
+                    homeLan.any { Prefix(it).contains(ip) } -> "direct LAN · UDP"
+                    ':' in host && !globalV6.contains(ip) || nonWan.any { it.contains(ip) } -> "unknown"
+                    else -> "direct WAN · UDP"
+                }
+            }
             else -> "direct · UDP"
         }
     }

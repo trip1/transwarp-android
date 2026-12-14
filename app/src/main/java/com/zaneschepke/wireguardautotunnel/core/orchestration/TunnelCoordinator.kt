@@ -188,6 +188,8 @@ class TunnelCoordinator(
         tunnelProvider.backendStatus.value.activeTunnels.keys + listOfNotNull(NebulaVpnService.active.value?.first)
 
     private val tunnelMutex = Mutex()
+    // Last successfully applied Home profile, including in-place renewals. No private key.
+    private var rankedHome: Nebula.Profile? = null
     private val ladder =
         EndpointLadder(scope, backendStatus) {
             networkMonitor.connectivityStateFlow.value?.activeNetwork?.network
@@ -298,15 +300,15 @@ class TunnelCoordinator(
         if (tunnelRepository.getById(t.id) != t) return expiresMs
         tunnelRepository.save(updated)
         Timber.i("Nebula ${t.name} profile renewed, expires $expires")
-        if (NebulaVpnService.active.value?.first != t.id) return expiresMs
-        val active = routing.active.value?.takeIf { it.first == t.id }?.second?.nebula ?: t.nebulaRunProfile()
-        val next = checkedPlan(updated, routing.choice(t.id).first())?.nebula ?: updated.nebulaRunProfile()
-        // A changed enrollment invalidates both the running gateway pins and any in-flight probe.
-        if (next.sameVpn(active) && routing.active.value?.second?.gateway == null) {
-            val yaml = updated.nebulaYaml(next)
-            val reloaded = withContext(Nebula.dispatcher) { runCatching { Nebmobile.reload(yaml) } }
-            if (reloaded.isSuccess) return expiresMs.also { Timber.i("Nebula ${t.name} reloaded in place") }
-            Timber.i(reloaded.exceptionOrNull(), "Nebula reload refused, restarting")
+        tunnelMutex.withLock {
+            if (NebulaVpnService.active.value?.first != t.id || tunnelRepository.getById(t.id) != updated) return expiresMs
+            val active = routing.active.value?.takeIf { it.first == t.id }?.second?.nebula ?: t.nebulaRunProfile()
+            val next = checkedPlan(updated, routing.choice(t.id).first())?.nebula ?: updated.nebulaRunProfile()
+            // A changed enrollment invalidates both the running gateway pins and any in-flight probe.
+            if (next.sameVpn(active) && routing.active.value?.second?.gateway == null) {
+                if (reloadNebula(updated, next)) return expiresMs.also { Timber.i("Nebula ${t.name} reloaded in place") }
+                Timber.i("Nebula reload refused, restarting")
+            }
         }
         // the stop clears NebulaVpnService.active, which cancels this renew loop (collectLatest) before the start
         withContext(NonCancellable) {
@@ -316,15 +318,35 @@ class TunnelCoordinator(
         return expiresMs
     }
 
+    private suspend fun reloadNebula(t: TunnelConfig, profile: Nebula.Profile): Boolean {
+        val run = profile.forNetwork(routing.isHome(t.id))
+        val yaml = t.nebulaYaml(run)
+        return withContext(Nebula.dispatcher) {
+            runCatching { Nebmobile.reload(yaml) }
+                .onSuccess { rankedHome = run.takeIf { it.homeLan.isNotEmpty() } }
+                .onFailure { Timber.w(it, "Nebula reload failed") }.isSuccess
+        }
+    }
+
     init {
         nebulaRenewLoop(scope)
         scope.launch {
             // Revoke trust immediately, coalesce flaps before restarting. Never promote back to Home automatically.
-            routing.network.onEach { net -> if (routing.trusted?.second != net) routing.trusted = null }
+            val networks = routing.network.onEach { net -> if (routing.trusted?.second != net) routing.trusted = null }
+            Nebula.underlayChanges(networks)
                 .collectLatest { net ->
-                    if (net == null) return@collectLatest
-                    delay(750)
                     tunnelMutex.withLock {
+                        if (net != routing.current) return@withLock
+                        // Clear ranking even if an expired grant prevents the existing Home → Away restart.
+                        val nebula = NebulaVpnService.active.value?.first
+                        val ranked = rankedHome
+                        if (nebula != null && ranked != null && !routing.isHome(nebula)) {
+                            try {
+                                tunnelRepository.getById(nebula)?.let { reloadNebula(it, ranked) }
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { Timber.w(e, "Could not clear Nebula Home ranking") }
+                        }
+                        serviceManager.rebindNebula()
                         val (id, plan) = routing.active.value ?: return@withLock
                         if (id !in activeIds() || plan.mode !in listOf(Mode.HOME, Mode.HOTEL)) return@withLock
                         val t = tunnelRepository.getById(id) ?: return@withLock
@@ -352,7 +374,6 @@ class TunnelCoordinator(
                 .filter { it != "none" }
                 .drop(1)
                 .collect {
-                    serviceManager.rebindNebula()
                     ladder.steppedDown().forEach { restartOnLadder(it, 0, TunnelActionSource.USER) }
                 }
         }
@@ -556,7 +577,7 @@ class TunnelCoordinator(
         copy(tunnelStatisticsPollInterval = tunnelStatisticsPollInterval.coerceAtLeast(15)) else this
 
     private suspend fun checkedPlan(t: TunnelConfig, selection: Selection?,
-        home: Boolean = routing.trusted == (t.id to routing.current), sites: List<MeshDirectory.Site> = emptyList(),
+        home: Boolean = routing.isHome(t.id), sites: List<MeshDirectory.Site> = emptyList(),
         approval: MeshDirectory.Directory? = null): SmartPlan? {
         if (selection == null) {
             require(sites.isEmpty())
@@ -706,7 +727,7 @@ class TunnelCoordinator(
         // split tunneling: the same per-app lists as WireGuard (the tunnel's own, or the global tunnel's when enabled)
         val splitSource = if (getSnapshot().general.isGlobalSplitTunnelEnabled) tunnelRepository.globalTunnelFlow.firstOrNull() ?: tunnelConfig else tunnelConfig
         val iface = runCatching { splitSource.getConfig().`interface` }.getOrNull()
-        val profile = plan?.nebula ?: tunnelConfig.nebulaRunProfile()
+        val profile = plan?.nebula?.forNetwork(routing.isHome(tunnelConfig.id)) ?: tunnelConfig.nebulaRunProfile()
         return runCatching { tunnelConfig.nebulaYaml(profile) }
             .mapCatching {
                 serviceManager.startNebula(tunnelConfig.id, tunnelConfig.name, Nebula.encode(profile), it,
@@ -715,6 +736,7 @@ class TunnelCoordinator(
             .onSuccess {
                 _actions.emit(TunnelActionEvent.Started(tunnelId = tunnelConfig.id, source = source))
                 replaceLastActiveTunnelIds(setOf(tunnelConfig.id))
+                rankedHome = profile.takeIf { it.homeLan.isNotEmpty() }
                 directPaths.start(tunnelConfig, liveStats = false, plan = plan)
             }
             .onFailure {
@@ -850,6 +872,7 @@ class TunnelCoordinator(
     private suspend fun stopTunnelInternal(id: Int, source: TunnelActionSource) {
         if (id == NebulaVpnService.active.value?.first) {
             directPaths.stop(id)
+            rankedHome = null
             serviceManager.stopNebula()
             _actions.emit(TunnelActionEvent.Stopped(tunnelId = id, source = source))
             replaceLastActiveTunnelIds(tunnelProvider.backendStatus.value.activeTunnels.keys)
@@ -881,6 +904,7 @@ class TunnelCoordinator(
         }
         NebulaVpnService.active.value?.let {
             directPaths.stop(it.first)
+            rankedHome = null
             serviceManager.stopNebula()
             _actions.emit(TunnelActionEvent.Stopped(tunnelId = it.first, source = source))
         }

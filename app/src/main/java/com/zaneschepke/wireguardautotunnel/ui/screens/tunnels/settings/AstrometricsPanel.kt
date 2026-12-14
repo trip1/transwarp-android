@@ -45,7 +45,7 @@ private suspend fun Network.get(hub: String, path: String) = withContext(Dispatc
 private data class DevicePoint(val path: String, val counters: Counters?, val rates: Pair<Long, Long>?)
 private data class Sample(val burst: Astrometrics.Burst, val devices: Map<String, DevicePoint>)
 
-private fun devices(state: TunnelUiState, previous: Sample?, labels: MutableMap<String, String>): Map<String, DevicePoint> {
+private fun devices(state: TunnelUiState, previous: Sample?, labels: MutableMap<String, String>, homeLan: List<String>): Map<String, DevicePoint> {
     val tunnel = state.tunnel ?: return emptyMap()
     val dir = DirectPaths.directories.value[tunnel.id]
     val direct = DirectPaths.direct.value[tunnel.id].orEmpty()
@@ -66,7 +66,7 @@ private fun devices(state: TunnelUiState, previous: Sample?, labels: MutableMap<
             headers, peer.publicKey) ?: "Peer ${points.size + 1}"
         val fresh = now - state.lastStatsAtMs in 0L..20_000L
         val path = Astrometrics.path(fresh && (tunnel.isNebula || (peer.lastHandshakeSeconds ?: 0) > 0),
-            peer.endpoint, tunnel.isNebula, route)
+            peer.endpoint, tunnel.isNebula, route, homeLan)
         val counters = peer.rxBytes?.let { rx -> peer.txBytes?.let { Counters(state.lastStatsAtMs, rx, it) } }
             ?.takeIf { now - it.time in 0L..20_000L }
         points[id] = DevicePoint(path, counters, counters?.rates(previous?.devices?.get(id)?.counters, now))
@@ -86,7 +86,7 @@ private fun devices(state: TunnelUiState, previous: Sample?, labels: MutableMap<
 internal fun AstrometricsPanel(state: TunnelUiState, routing: SmartRoutes, hub: String, address: String?,
     mtu: Int?, routes: List<String>) {
     val events = remember { mutableStateListOf<String>() }
-    key(state.isRunning) { Checks(state, hub, address, mtu, routes) }
+    key(state.isRunning) { Checks(state, hub, address, mtu, routes, routing) }
     if (LocalLifecycleOwner.current.lifecycle.currentStateAsState().value != Lifecycle.State.RESUMED) return
     val recovery = remember { Astrometrics.Recovery() }
     val network by routing.network.collectAsState(routing.current)
@@ -104,7 +104,7 @@ internal fun AstrometricsPanel(state: TunnelUiState, routing: SmartRoutes, hub: 
 }
 
 @Composable
-private fun Checks(state: TunnelUiState, hub: String, address: String?, mtu: Int?, routes: List<String>) {
+private fun Checks(state: TunnelUiState, hub: String, address: String?, mtu: Int?, routes: List<String>, routing: SmartRoutes) {
     val tunnel = state.tunnel ?: return
     val latest by rememberUpdatedState(state)
     val cm = LocalContext.current.getSystemService(ConnectivityManager::class.java)
@@ -148,7 +148,7 @@ private fun Checks(state: TunnelUiState, hub: String, address: String?, mtu: Int
                         val report = withTimeout(25_000) { Astrometrics.run(ping) { vpn.get(hub, it) } }
                         check(cm.activeNetwork == vpn)
                         val names = mutableMapOf<String, String>()
-                        val points = devices(latest, history.lastOrNull(), names)
+                        val points = devices(latest, history.lastOrNull(), names, routing.homeLan(tunnel.id))
                         labels = names
                         history.add(Sample(report.burst, points))
                         if (history.size > 12) history.removeAt(0)

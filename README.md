@@ -53,6 +53,24 @@ While Mesh is foregrounded, the last 12 recovery events show observed backend do
 on the new network. This includes idle time and stats refresh delay, not handshake duration.
 Missing observations aren't estimated. No extra polling, routing changes or MTU changes (1300).
 
+## Nebula roaming
+
+Only a confirmed Smart Routing **Home** session ranks the hub’s advertised LAN routes.
+They must be private, within enrollment and separate from the mesh. Neither an SSID,
+a private address nor legacy `preferred_ranges` grants trust. Without confirmation or
+LAN hints there is no ranking; static endpoints, discovery and relay fallback remain.
+
+A change of Android underlay revokes session trust. After 750 ms of stability the existing
+`Nebmobile.rebind()` refreshes lighthouse advertisements. Nebula v1.12.0 re-queries
+on outbound traffic after rebind (`inside.go`) and retries direct paths from relay
+through `HostInfo.TryPromoteBest` (client traffic, default every 1,000 promotion checks).
+This is not an immediate or guaranteed direct switch. No additional timer probes.
+
+Mesh and Astrometrics use fresh hostmap evidence: a current remote inside a confirmed
+LAN is **direct LAN**, a public remote **direct WAN**, and a relay without a direct
+remote **relay**. Missing, stale or ambiguous evidence is **unknown**. These labels
+do not change routes, firewall rules, exit choices or the 1300-byte MTU.
+
 ## Building
 
 The app consumes published [core](https://github.com/wgtunnel/core) artifacts from Maven Central by default (`libs.bundles.wgtunnel.core`). That is enough for most app-only work.

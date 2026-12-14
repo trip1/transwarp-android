@@ -46,6 +46,7 @@ import com.zaneschepke.wireguardautotunnel.ui.navigation.Route
 import com.zaneschepke.wireguardautotunnel.ui.common.button.SurfaceRow
 import com.zaneschepke.wireguardautotunnel.ui.common.label.GroupLabel
 import com.zaneschepke.wireguardautotunnel.ui.common.text.DescriptionText
+import com.zaneschepke.wireguardautotunnel.util.network.Astrometrics
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory.PathKind
 import com.zaneschepke.wireguardautotunnel.util.network.Nebula
@@ -241,18 +242,24 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                         delay(if (active?.mode == Mode.BATTERY) 60.seconds else 10.seconds)
                     }
                 }
+                val fresh = uiState.isRunning && System.currentTimeMillis() - uiState.lastStatsAtMs in 0L..20_000L
+                val homeLan = coordinator.routing.homeLan(tunnel.id)
                 onlineDevices.forEach { dev ->
-                    // Nebula member on a Nebula tunnel: its hostmap remote / relay; a WireGuard Direct Paths peer: direct;
-                    // anything else crosses the hub
                     val endpoint = when {
-                        profile != null && dev.kind == "nebula" -> peers.firstOrNull { p ->
-                            p.allowedIPs.orEmpty().split(',').any { a -> a.trim().substringBefore('/') in dev.addresses }
+                        profile != null -> peers.firstOrNull { p ->
+                            p.publicKey == dev.name || p.allowedIPs.orEmpty().split(',').any { a ->
+                                a.trim().substringBefore('/') in dev.addresses
+                            }
                         }?.endpoint
-                        profile == null && dev.publicKey in direct -> dev.endpoint
+                        dev.publicKey in direct -> dev.endpoint
                         else -> "relay $hub"
                     }
-                    val (kind, via) = MeshDirectory.pathOf(endpoint, dev.meshIp in lighthouses || dev.kind == "node", names)
-                    val path = when (kind) {
+                    val (kind, via) = MeshDirectory.pathOf(endpoint, profile == null && (dev.meshIp in lighthouses || dev.kind == "node"), names)
+                    val path = if (profile != null) {
+                        val observed = Astrometrics.path(fresh, endpoint, true, null, homeLan)
+                        if (kind == PathKind.RELAYED && observed != "unknown") stringResource(R.string.mesh_path_relayed, via.orEmpty())
+                        else observed
+                    } else when (kind) {
                         PathKind.DIRECT -> stringResource(R.string.mesh_path_direct)
                         PathKind.RELAYED -> stringResource(R.string.mesh_path_relayed, via.orEmpty())
                         PathKind.LIGHTHOUSE -> stringResource(R.string.mesh_path_lighthouse)

@@ -41,6 +41,10 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     val gatewayStatus = MutableStateFlow("")
     val active = MutableStateFlow<Pair<Int, SmartPlan>?>(null)
 
+    fun isHome(id: Int) = trusted == (id to current)
+    fun homeLan(id: Int) = active.value?.takeIf { it.first == id && isHome(id) }
+        ?.second?.nebula?.homeLan.orEmpty()
+
     @Suppress("DEPRECATION")
     internal fun visited(): List<String> = cm.allNetworks.filter {
         cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false
@@ -50,7 +54,7 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
             .map { it.destination.toString() }
     }.distinct()
 
-    fun plan(t: TunnelConfig, selection: Selection, home: Boolean = trusted == (t.id to current),
+    fun plan(t: TunnelConfig, selection: Selection, home: Boolean = isHome(t.id),
         sites: List<MeshDirectory.Site> = emptyList(), approval: MeshDirectory.Directory? = null): SmartPlan {
         if ((selection.mode == Mode.PRIVACY || sites.isNotEmpty()) && android.os.Build.VERSION.SDK_INT >= 28) {
             require(Settings.Global.getString(context.contentResolver, "private_dns_mode") == "off") {

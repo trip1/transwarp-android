@@ -124,7 +124,8 @@ fun TunnelConfig.smartPlan(requested: Mode, dir: MeshDirectory.Directory, truste
         require(conflict == null) { "Overlap with $conflict. Hotel refused; change networks or use Full Warp." }
     }
     val routes = if (mode == Mode.HOME) mesh else split
-    val run = neb?.copy(routes = routes.filterNot { cidr -> native.any { Prefix(it).contains(Prefix(cidr)) } }.map { cidr ->
+    val homeLan = if (mode == Mode.HOME && dir.selfLan) hints?.lan.orEmpty().distinct() else emptyList()
+    val run = neb?.copy(homeLan = homeLan, routes = routes.filterNot { cidr -> native.any { Prefix(it).contains(Prefix(cidr)) } }.map { cidr ->
         neb.routes.first { it.cidr != Nebula.DEFAULT_ROUTE && Prefix(it.cidr).contains(Prefix(cidr)) }.copy(cidr = cidr)
     })
     val pair = if (paired) Gateway.checked(hub, dir.selfIp, lan, mesh, config, run) else null

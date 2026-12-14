@@ -260,6 +260,27 @@ class SmartRoutingTest {
         assertTrue(runCatching { explicit.smartPlan(Mode.FULL, dir) }.isFailure)
     }
 
+    @Test fun onlyConfirmedHomeRanksAdvertisedLan() {
+        val profile = Nebula.Profile("10.89.200.5/16", "ca", "cert", dns = "10.89.0.1",
+            preferredRanges = listOf("192.168.0.0/16", "10.0.0.0/8", "bad"),
+            routes = listOf(Nebula.Route("192.168.2.0/24", "10.89.0.1")))
+        val neb = wg.copy(nebulaProfile = Nebula.encode(profile))
+        fun ranges(mode: Mode, trusted: Boolean, directory: MeshDirectory.Directory = dir): String? {
+            val run = neb.smartPlan(mode, directory, trusted).nebula!!
+            return kotlinx.serialization.json.Json.decodeFromString<kotlinx.serialization.json.JsonObject>(neb.nebulaYaml(run))["preferred_ranges"]?.toString()
+        }
+        assertEquals("""["192.168.2.0/24"]""", ranges(Mode.HOME, true))
+        val home = neb.smartPlan(Mode.HOME, dir, true).nebula!!
+        // Loss of trust must work even if the Away routing grant expired. No route/credential rollback.
+        val renewed = home.copy(certPem = "new")
+        assertEquals(renewed.copy(homeLan = emptyList()), renewed.forNetwork(false))
+        assertEquals(renewed, renewed.forNetwork(true))
+        assertEquals(renewed.forNetwork(false), Nebula.parse(Nebula.encode(renewed)))
+        assertNull(ranges(Mode.HOME, false))
+        assertNull(ranges(Mode.AWAY, true))
+        assertNull(ranges(Mode.HOME, true, dir.copy(routing = null)))
+    }
+
     @Test fun nebulaPreservesViaAndRefusesRemovedAlternate() {
         val profile = Nebula.Profile("10.89.200.5/16", "ca", "cert", dns = "10.89.0.1",
             routes = listOf(Nebula.Route("192.168.2.0/24", "10.89.0.1"), Nebula.Route("0.0.0.0/0", "10.89.0.1")),

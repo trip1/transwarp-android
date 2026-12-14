@@ -2,6 +2,7 @@ package com.zaneschepke.wireguardautotunnel
 
 import com.zaneschepke.wireguardautotunnel.util.network.MeshEnroll
 import com.zaneschepke.wireguardautotunnel.util.network.Nebula
+import kotlinx.coroutines.flow.toList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
@@ -14,6 +15,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NebulaTest {
+    @Test fun underlayRefreshIgnoresInitialDuplicatesAndOfflineAndCoalescesRoams() = kotlinx.coroutines.runBlocking {
+        suspend fun changes(vararg networks: Int?) = Nebula.underlayChanges(kotlinx.coroutines.flow.flowOf(*networks)).toList()
+        assertEquals(emptyList<Int>(), changes(1, 1))
+        assertEquals(emptyList<Int>(), changes(1, 2, null))
+        assertEquals(listOf(3), changes(1, 2, null, 3, 3))
+    }
+
     // contract section 2 example, as gofire sends it
     private val enrollNebula =
         """{"ip":"10.90.200.7/16","ca_pem":"CA","cert_pem":"CERT","lighthouses":[
@@ -154,12 +162,13 @@ class NebulaTest {
         assertEquals("10.90.0.1/32, fdee:6e65:6275:6c61::1/128", a.peers[0].allowedIPs)
     }
 
-    // Phase 34: preferred_ranges render top level; renew due at min(6 h, half-life); a cert-only renew reloads in place
+    // Legacy preferred_ranges survive storage but are never a trust signal; renew due at min(6 h, half-life); a cert-only renew reloads in place
     @Test
     fun renewAndPreferredRanges() {
         val p = Nebula.parse(enrollNebula.replace("\"role\"", "\"preferred_ranges\":[\"10.0.0.0/16\",\"192.168.0.0/16\"],\"role\""))
+        assertEquals(null, Json.parseToJsonElement(Nebula.yaml(p, key)).jsonObject["preferred_ranges"])
         assertEquals(listOf("10.0.0.0/16", "192.168.0.0/16"),
-            Json.parseToJsonElement(Nebula.yaml(p, key)).jsonObject["preferred_ranges"]!!.jsonArray.map { it.jsonPrimitive.content })
+            Nebula.parse(Nebula.encode(p)).preferredRanges)
         assertEquals(null, Json.parseToJsonElement(Nebula.yaml(Nebula.parse(enrollNebula), key)).jsonObject["preferred_ranges"])
         val h = 3_600_000L
         assertEquals(6 * h, Nebula.renewDueAt(0, 90 * 24 * h)) // 90 d TTL: the 6 h refresh
