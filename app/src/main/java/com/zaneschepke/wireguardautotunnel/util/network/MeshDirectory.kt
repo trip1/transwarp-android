@@ -93,18 +93,28 @@ object MeshDirectory {
     fun fetch(hub: String): Directory = parse(request(hub, "GET", "/v1/mesh/directory"))
 
     /** Blocking HTTP/1.0 to the hub's directory listener (source-IP auth over the tunnel); the 2xx body. */
-    fun request(hub: String, method: String, path: String, json: String? = null): String =
-        Socket().use { s ->
-            s.connect(InetSocketAddress(hub, PORT), 5_000)
-            s.soTimeout = 15_000
+    fun request(hub: String, method: String, path: String, json: String? = null,
+        socket: Socket = Socket(), timeout: Int = 15_000, limit: Int = Int.MAX_VALUE): String =
+        socket.use { s ->
+            s.connect(InetSocketAddress(hub, PORT), minOf(timeout, 5_000))
+            s.soTimeout = timeout
             val body = json?.toByteArray() ?: ByteArray(0)
             val head = "$method $path HTTP/1.0\r\nHost: $hub:$PORT\r\n" +
                 (if (json != null) "Content-Type: application/json\r\nContent-Length: ${body.size}\r\n" else "") + "\r\n"
             // HTTP/1.0: no chunked encoding, body ends at EOF
             s.getOutputStream().apply { write(head.toByteArray() + body); flush() }
-            val res = s.getInputStream().readBytes().decodeToString()
-            val status = res.substringBefore("\r\n").split(' ').getOrNull(1)
-            if (status?.startsWith("2") != true) error("$path: HTTP $status ${res.substringAfter("\r\n\r\n").take(200)}".trim())
+            val bytes = java.io.ByteArrayOutputStream()
+            val input = s.getInputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                require(count <= limit - bytes.size())
+                bytes.write(buffer, 0, count)
+            }
+            val res = bytes.toString("UTF-8")
+            val status = res.substringBefore("\r\n").split(' ').getOrNull(1)?.toIntOrNull()
+            if (status == null || status !in 200..299) throw HttpError(status, "$path: HTTP $status ${res.substringAfter("\r\n\r\n").take(200)}".trim())
             res.substringAfter("\r\n\r\n")
         }
 
@@ -114,6 +124,8 @@ object MeshDirectory {
             put("name", kotlinx.serialization.json.JsonPrimitive(w.name))
         }.toString())
     }
+
+    class HttpError(val code: Int?, message: String) : IllegalStateException(message)
 
     enum class PathKind { DIRECT, RELAYED, LIGHTHOUSE, UNKNOWN }
 

@@ -94,6 +94,10 @@ fun MeshScreen(viewModel: TunnelViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
     ) {
+        key(tunnel, uiState.isRunning) {
+            AstrometricsPanel(uiState, hub, profile?.addresses ?: config?.`interface`?.address,
+                if (profile != null) Nebula.MTU else config?.`interface`?.mtu, routes)
+        }
         if (dir == null) DescriptionText(stringResource(R.string.mesh_waiting), Modifier.padding(horizontal = 16.dp))
         val navController = LocalNavController.current
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
