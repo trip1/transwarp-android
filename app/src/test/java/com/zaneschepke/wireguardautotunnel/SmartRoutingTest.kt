@@ -7,6 +7,8 @@ import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
 import com.zaneschepke.wireguardautotunnel.util.network.GatewayWatch
 import com.zaneschepke.wireguardautotunnel.util.network.smartPlan
+import com.zaneschepke.wireguardautotunnel.domain.model.DnsSettings
+import com.zaneschepke.wireguardautotunnel.util.extensions.toTunnelDnsConfigOrNull
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -33,6 +35,92 @@ class SmartRoutingTest {
         AllowedIPs = 10.89.0.2/32
         Endpoint = 192.0.2.2:51820
     """.trimIndent().let { "\n$it" })
+
+    private val siteRow = """{"name":"zz-cabin","router":"zz-travel","cidr":"192.168.77.0/24","dns":"192.168.77.1",
+        "domain":"zz-cabin.home.arpa","online":true,"rx_bytes":12,"tx_bytes":45}"""
+    private fun directory(row: String) = MeshDirectory.parse("""{"self":{"name":"zz-phone","mesh_ip":"10.89.200.5","lan":true,
+        "routing":{"mesh_routes":["10.89.0.0/16"],"lan_routes":["192.168.2.0/24"]}},"sites":[$row]}""")
+
+    @Test fun siteDirectoryRejectsMalformedApprovals() {
+        val site = directory(siteRow).sites.single()
+        assertEquals(true, site.online)
+        assertEquals(12L, site.rx)
+        assertTrue(dir.sites.isEmpty())
+        for ((a,b) in listOf("zz-travel" to "bad.name", "192.168.77.0" to "192.168.77.1", "192.168" to "8.8",
+            "192.168.77.1" to "192.168.78.1", "home.arpa" to "test", "true" to "\"true\"", ":12" to ":-1", ":45" to ":1.2"))
+            assertTrue(directory(siteRow.replace(a,b)).sites.isEmpty())
+    }
+
+    @Test fun expiredOrRestrictedCallersAndAmbiguousRowsGetNoSites() {
+        fun read(extra: String) = MeshDirectory.parse("""{"self":{"name":"zz-phone","mesh_ip":"10.89.200.5","lan":true,$extra},"sites":[$siteRow]}""")
+        for (extra in listOf("\"profile\":\"guest\"", "\"service_grants\":true", "\"service_grants\":[\"zz-nas\"]",
+            "\"expires_at\":\"2000-01-01T00:00:00Z\"")) assertTrue(read(extra).sites.isEmpty())
+        assertTrue(directory("$siteRow,$siteRow").sites.isEmpty())
+        assertTrue(directory(siteRow.replace("{", "{\"endpoint\":\"zz-local\", ")).sites.isEmpty())
+        assertNull(directory("""{"name":"zz-site","router":"zz-router","cidr":"172.31.8.0/24"}""").sites.single().online)
+    }
+
+    @Test fun sitesNeedFreshExplicitAwayConsentOnPrimary() {
+        val t = wg.copy(quickConfig = wg.quickConfig.replace("phone", "zz-phone")
+            .replace("0.0.0.0/0, ::/0", "10.89.0.0/16, 192.168.2.0/24"))
+        val rows = siteRow + "," + siteRow.replace("cabin", "camp").replace(".77.", ".78.")
+        val d = directory(rows)
+        val selected = d.sites.map { it.approval }
+        val saved = Selection.from(t, Mode.AWAY, d, 1000)
+        val local = listOf("172.20.0.0/16", "0.0.0.0/0")
+        assertFalse(saved.plan(t, false, local, 1100).routes.contains(selected.first().cidr))
+        fun activate(fresh: MeshDirectory.Directory? = d, visited: List<String> = local, s: Selection = saved, now: Long = 1100) =
+            s.plan(t, false, visited, now, selected, fresh)
+        val run = activate(directory(rows.replace(":12", ":20")))
+            .wireGuard(t.getRunConfig())
+        assertEquals("10.89.0.0/16, 192.168.2.0/24, 192.168.77.0/24, 192.168.78.0/24", run.peers.single().allowedIPs)
+        assertEquals("10.89.0.1", run.`interface`.dns)
+        for (bad in listOf(null, dir, d.copy(selfLan = false), d.copy(grants = listOf("zz-app")),
+            d.copy(sites = d.sites + d.sites.first().copy(name = "zz-other", cidr = "192.168.77.128/25")),
+            d.copy(sites = d.sites.map { it.copy(router = "zz-phone") }), d.copy(sites = d.sites.reversed().drop(1))))
+            assertTrue(runCatching { activate(bad) }.isFailure)
+        for (bad in listOf("192.168.77.5/32", "192.168.77.128/25", "192.168.0.0/16"))
+            assertTrue(runCatching { activate(visited = listOf(bad)) }.isFailure)
+        for (bad in listOf(saved.copy(failover = true), saved.copy(mode = Mode.HOME), saved.copy(at = 0)))
+            assertTrue(runCatching { activate(s = bad) }.isFailure)
+        assertTrue(runCatching { activate(now = 601001) }.isFailure)
+        for (row in listOf(siteRow.replace(".77.", ".2."), siteRow.replace("192.168.77", "10.89.1"),
+            siteRow.replace("zz-travel", "zz-phone"))) {
+            val conflict = directory(row)
+            assertTrue(runCatching { saved.plan(t, false, local, 1100, conflict.sites.map { it.approval }, conflict) }.isFailure)
+        }
+    }
+
+    @Test fun discoveryCannotRedirectHubToDirectPeers() {
+        val devices = listOf("10.89.0.1", "10.89.200.7", "10.89.200.8, 10.89.0.1").mapIndexed { index, ip ->
+            MeshDirectory.Device("zz-$index", ip, "client", true, "zz-$index", "192.0.2.1:51820")
+        }
+        val d = dir.copy(selfPeers = true, devices = devices)
+        val peers = MeshDirectory.directPeers(d, false, emptyMap(), 0, "10.89.0.1", setOf("zz-1"))
+        assertTrue(peers.isEmpty())
+    }
+
+    @Test fun standbyNeverGetsSiteOrDns() {
+        val t = pair.copy(quickConfig = pair.quickConfig.replace("phone", "zz-phone"))
+        val d = directory(siteRow)
+        val choice = Selection.from(t, Mode.AWAY, d)
+        val plan = choice.plan(t, false, listOf("172.16.1.0/24"), sites = d.sites.map { it.approval }, approval = d)
+        val config = plan.wireGuard(t.getRunConfig())
+        assertEquals(listOf("10.89.0.0/16, 192.168.2.0/24, 192.168.77.0/24", "10.89.0.2/32"), config.peers.map { it.allowedIPs })
+        val dns = DnsSettings().meshPreset().toTunnelDnsConfigOrNull(config)!!
+        assertEquals(listOf("10.89.0.1:53"), dns.upstream)
+        assertTrue("home.arpa" in dns.localSuffixes.orEmpty())
+        assertEquals(com.wgtunnel.backend.model.dns.DnsSplitMode.TUNNEL, dns.splitMode)
+        assertFalse(kotlinx.serialization.json.Json.encodeToString(choice).contains("zz-cabin"))
+    }
+
+    @Test fun siteRatesTrackRouterSamplesAndResets() {
+        val first = directory(siteRow).copy(sampledAt = 1000)
+        val next = directory(siteRow.replace(":12", ":72").replace(":45", ":30")).copy(sampledAt = 31000)
+        assertEquals(2L to null, next.rates(first, next.sites.single()))
+        assertEquals(null to null, next.rates(next, next.sites.single()))
+        assertEquals(null to null, next.rates(first, next.sites.single().copy(router = "zz-new")))
+    }
 
     @Test fun pinnedPairCanSelectAway() {
         val choice = Selection.from(pair, Mode.AWAY, dir)

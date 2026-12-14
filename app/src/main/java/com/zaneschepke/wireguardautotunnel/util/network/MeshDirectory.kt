@@ -45,6 +45,34 @@ object MeshDirectory {
     /** Phase 37: name only (MACs stay on the hub). */
     data class Wol(val name: String)
 
+    data class Site(val name: String, val router: String, val cidr: String, val dns: String?, val domain: String?,
+        val online: Boolean? = null, val rx: Long? = null, val tx: Long? = null) {
+        // Telemetry can change between preview and apply; approval fields must match exactly.
+        val approval get() = copy(online = null, rx = null, tx = null)
+    }
+
+    private val label = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+    private val siteFields = setOf("name", "router", "cidr", "dns", "domain", "online", "rx_bytes", "tx_bytes")
+    private fun site(row: JsonObject): Site {
+        require(siteFields.containsAll(row.keys))
+        fun text(key: String) = row[key]?.jsonPrimitive?.also { require(it.isString) }?.content
+        fun count(key: String) = row[key]?.jsonPrimitive?.let {
+            require(!it.isString)
+            it.content.toLong().also { n -> require(n >= 0 && n.toString() == it.content) }
+        }
+        val name = requireNotNull(text("name"))
+        val router = requireNotNull(text("router"))
+        val cidr = requireNotNull(text("cidr"))
+        require(label.matches(name) && label.matches(router) && ':' !in cidr)
+        val subnet = Prefix(cidr)
+        val dns = text("dns")
+        val domain = text("domain")
+        if (dns == null) require(domain == null)
+        else require(domain == "$name.home.arpa" && subnet.contains(Prefix("$dns/32")))
+        val online = row["online"]?.let { require(it == JsonPrimitive(true) || it == JsonPrimitive(false)); it == JsonPrimitive(true) }
+        return Site(name, router, cidr, dns, domain, online, count("rx_bytes"), count("tx_bytes"))
+    }
+
     data class Directory(
         val selfIp: String,
         val selfPeers: Boolean,
@@ -61,7 +89,18 @@ object MeshDirectory {
         val selfLan: Boolean = false,
         val selfExit: Boolean = false,
         val routing: Routing? = null,
-    )
+        val sites: List<Site> = emptyList(),
+        val sampledAt: Long = 0,
+        val siteRates: Map<String, Pair<Long?, Long?>> = emptyMap(),
+    ) {
+        fun rates(previous: Directory?, site: Site): Pair<Long?, Long?> {
+            if (previous == null || previous.sampledAt <= 0 || sampledAt - previous.sampledAt !in 1..90_000) return null to null
+            val old = previous.sites.singleOrNull { it.approval == site.approval } ?: return null to null
+            fun rate(a: Long?, b: Long?) = if (a == null || b == null || b < a) null else
+                ((b - a) / ((sampledAt - previous.sampledAt) / 1000.0)).toLong()
+            return rate(old.rx, site.rx) to rate(old.tx, site.tx)
+        }
+    }
 
     @kotlinx.serialization.Serializable
     data class Routing(
@@ -74,6 +113,17 @@ object MeshDirectory {
         val o = Json.parseToJsonElement(json).jsonObject
         fun JsonObject.s(k: String) = this[k]?.jsonPrimitive?.contentOrNull.orEmpty()
         val self = o["self"]?.jsonObject
+        // Reject the whole list: dropping one malformed row could hide an overlap.
+        val sites = runCatching {
+            val rows = o["sites"]?.jsonArray ?: return@runCatching emptyList()
+            require(self?.get("lan") == JsonPrimitive(true) && self["service_grants"]?.jsonArray.isNullOrEmpty())
+            require(self.s("profile").let { it.isEmpty() || it in MeshAdmin.fullProfiles })
+            self["expires_at"]?.jsonPrimitive?.contentOrNull?.let {
+                require(java.time.Instant.parse(it).isAfter(java.time.Instant.now()))
+            }
+            require(rows.size <= 512)
+            rows.map { site(it.jsonObject) }.also { list -> require(list.distinctBy { it.name }.size == list.size) }
+        }.getOrDefault(emptyList())
         return Directory(
             self?.s("mesh_ip").orEmpty(),
             self?.get("peers") == JsonPrimitive(true),
@@ -95,6 +145,7 @@ object MeshDirectory {
             self?.get("admin_until")?.jsonPrimitive?.contentOrNull,
             self?.get("lan") == JsonPrimitive(true), self?.get("exit") == JsonPrimitive(true),
             self?.get("routing")?.let { runCatching { Json.decodeFromString<Routing>(it.toString()) }.getOrNull() },
+            sites,
         )
     }
 
@@ -205,10 +256,15 @@ object MeshDirectory {
         onRelay: Boolean,
         failed: Map<String, Pair<String, Long>>,
         now: Long,
+        hub: String? = null,
+        enrolledKeys: Set<String> = emptySet(),
     ): List<PeerSection> {
         if (onRelay || !dir.selfPeers) return emptyList()
         return dir.devices
             .filter { it.kind == "client" && it.online && it.endpoint.isNotEmpty() && it.meshIp != dir.selfIp }
+            // Even before Away is selected, directory traffic must stay on the enrolled peer.
+            .filter { it.meshIp != hub && it.publicKey !in enrolledKeys && ':' !in it.meshIp &&
+                runCatching { Prefix("${it.meshIp}/32", false) }.isSuccess }
             .filter { d -> failed[d.publicKey]?.let { (ep, at) -> ep == d.endpoint && now - at < RETRY_MS } != true }
             .map {
                 PeerSection(publicKey = it.publicKey, endpoint = it.endpoint, allowedIPs = "${it.meshIp}/32",

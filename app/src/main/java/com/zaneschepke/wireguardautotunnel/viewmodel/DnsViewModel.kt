@@ -263,14 +263,7 @@ class DnsViewModel(
     fun applyMeshDnsPreset() = intent {
         reduce {
             state.copy(
-                dnsSettings =
-                    state.dnsSettings.copy(
-                        tunnelDnsMode = TunnelDnsMode.Split,
-                        tunnelDnsProtocol = TunnelDnsProtocol.Plain,
-                        localSuffixes = "mesh, lab, gofire, home.arpa",
-                        splitSuffixTarget = SplitDnsSuffixTarget.Tunnel,
-                        useTunnelDnsServersInSplit = true,
-                    ),
+                dnsSettings = state.dnsSettings.meshPreset(),
                 tunnelEndpointError = null,
                 localSuffixesError = null,
             )

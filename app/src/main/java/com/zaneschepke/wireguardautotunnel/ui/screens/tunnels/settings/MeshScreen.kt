@@ -5,6 +5,7 @@ import com.zaneschepke.wireguardautotunnel.domain.model.TunnelConfig
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
 import com.zaneschepke.wireguardautotunnel.util.network.Selection
+import com.zaneschepke.wireguardautotunnel.util.network.siteWarnings
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -277,6 +278,7 @@ private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, a
     val saved by remember(t.id) { routing.choice(t.id) }.collectAsState(initial = null)
     val network by routing.network.collectAsState(initial = routing.current)
     val status by routing.gatewayStatus.collectAsState()
+    var sites by remember(t, active?.sites) { mutableStateOf(active?.sites.orEmpty()) }
     var failover by remember(t.id) { mutableStateOf(false) }
     var expanded by remember(t.id) { mutableStateOf(false) }
     var mode by remember(t.id) { mutableStateOf<Mode?>(null) }
@@ -286,11 +288,13 @@ private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, a
     SurfaceRow(title = "Smart Routing · ${active?.mode?.label ?: saved?.mode?.label ?: "Original"}",
         description = { DescriptionText(when {
             saved?.at == 0L -> "Grants changed. Existing VPN routes retained; revert and reconnect to refresh."
-            active != null -> "${active.routes.joinToString()} · VPN DNS ${active.dns}"
+            active != null -> "${active.routes.joinToString()} · VPN DNS ${active.dns}" +
+                if (active.sites.isEmpty()) "" else " · Sites this session: ${active.sites.joinToString { it.name }}"
             saved != null -> "Saved for next connection. If grants expire, revert and reconnect to refresh."
             else -> "Preview a mode or keep the original tunnel settings."
         }) }, onClick = { expanded = !expanded; mode = saved?.mode; failover = saved?.failover == true; message = "" })
     if (active?.gateway != null) DescriptionText(status.ifEmpty { "Checking LAN gateways…" })
+    if (!dir?.sites.isNullOrEmpty()) DescriptionText("${dir?.sites?.size} private sites · Smart Routing → Away")
     if (!expanded) return
     Column(Modifier.padding(horizontal = 16.dp)) {
         DescriptionText("Applying restarts this VPN and uses the displayed DNS instead of app overrides. For protection during restarts, enable Android’s Block connections without VPN.")
@@ -304,12 +308,37 @@ private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, a
                 description = { DescriptionText("Full LAN grant and enrolled standby required. Direct LAN IPs only; DNS stays on primary.") },
                 enabled = !busy, onClick = { failover = !failover; message = "" })
         }
-        val preview = remember(t, selected, dir, network, failover) {
+        if (selected == Mode.AWAY && dir != null && (dir.sites.isNotEmpty() || sites.isNotEmpty())) {
+            GroupLabel("Private sites · this connection only")
+            DescriptionText("Select sites and apply. Reconnects use ordinary Away. Loss of site approval stops this VPN. Mesh and home.arpa DNS go through the primary hub. RX/TX cover the entire router peer, measured at the hub.")
+            val warnings = remember(t, dir, network) { runCatching { dir.siteWarnings(t, routing.visited()) } }
+            for (site in dir.sites) {
+                val choice = site.approval
+                val chosen = choice in sites
+                val warning = warnings.fold({ it[site.name] }, { "Cannot check local routes." })
+                val rates = dir.siteRates[site.name]
+                val health = when (site.online) { true -> "Online"; false -> "Offline"; null -> "Health unknown" }
+                SurfaceRow(title = "${site.name} · ${site.cidr} · ${if (chosen) "On" else "Off"}", selected = chosen,
+                    enabled = !busy && (chosen || !failover && warning == null),
+                    description = {
+                        DescriptionText("${site.router} · $health\n" +
+                            "RX ${site.rx ?: "—"} B (${rates?.first ?: "—"} B/s) · TX ${site.tx ?: "—"} B (${rates?.second ?: "—"} B/s)")
+                        if (site.domain != null) DescriptionText("${site.domain} → hub → ${site.dns}")
+                        if (warning != null) DescriptionText(warning)
+                    }, onClick = { sites = if (chosen) sites - choice else sites + choice; message = "" })
+            }
+            if (sites.any { chosen -> dir.sites.none { it.approval == chosen } })
+                SurfaceRow(title = "Approvals changed · clear site selections", enabled = !busy, onClick = { sites = emptyList() })
+        }
+        if (dir?.selfExit == true) DescriptionText(if (t.isNebula) "Choose an approved exit in Nebula settings, then Full Warp."
+            else "Full Warp uses your authorized home exit. Away uses local internet. Sites are not exits.")
+        val preview = remember(t, selected, dir, network, failover, sites) {
             runCatching {
                 if (selected == null) null else {
                     requireNotNull(dir) { "Connect and wait for the mesh directory first." }
                     require(selected != Mode.HOME || network != null) { "Connect to the trusted network first." }
-                    routing.plan(t, Selection.from(t, selected, dir).copy(failover = selected == Mode.AWAY && failover), home = selected == Mode.HOME)
+                    routing.plan(t, Selection.from(t, selected, dir).copy(failover = selected == Mode.AWAY && failover), home = selected == Mode.HOME,
+                        sites = if (selected == Mode.AWAY) sites else emptyList(), approval = dir)
                 }
             }
         }

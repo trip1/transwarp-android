@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.provider.Settings
+import android.os.SystemClock
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.zaneschepke.wireguardautotunnel.data.DataStoreManager
@@ -40,7 +41,7 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     val active = MutableStateFlow<Pair<Int, SmartPlan>?>(null)
 
     @Suppress("DEPRECATION")
-    private fun visited(): List<String> = cm.allNetworks.filter {
+    internal fun visited(): List<String> = cm.allNetworks.filter {
         cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false
     }.flatMap { net ->
         requireNotNull(cm.getLinkProperties(net)) { "Network changed; check again." }.routes
@@ -48,13 +49,17 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
             .map { it.destination.toString() }
     }.distinct()
 
-    fun plan(t: TunnelConfig, selection: Selection, home: Boolean = trusted == (t.id to current)): SmartPlan {
-        if (selection.mode == Mode.PRIVACY && android.os.Build.VERSION.SDK_INT >= 28) {
+    fun plan(t: TunnelConfig, selection: Selection, home: Boolean = trusted == (t.id to current),
+        sites: List<MeshDirectory.Site> = emptyList(), approval: MeshDirectory.Directory? = null): SmartPlan {
+        if ((selection.mode == Mode.PRIVACY || sites.isNotEmpty()) && android.os.Build.VERSION.SDK_INT >= 28) {
             require(Settings.Global.getString(context.contentResolver, "private_dns_mode") == "off") {
-                "Turn Android Private DNS off first; it can override filtered VPN DNS."
+                "Turn Android Private DNS off first; it can override VPN DNS."
             }
         }
-        return selection.plan(t, home, if (selection.mode == Mode.HOTEL) visited() else emptyList())
+        if (sites.isNotEmpty()) require(approval != null && approval.sampledAt > 0 &&
+            SystemClock.elapsedRealtime() - approval.sampledAt in 0..60_000) { "Refresh the site directory." }
+        val local = if (selection.mode == Mode.HOTEL || sites.isNotEmpty()) visited() else emptyList()
+        return selection.plan(t, home, local, sites = sites, approval = approval)
     }
 
     /** The directory uses source IP auth. Never use an underlay HTTP response as a routing grant. */
@@ -72,9 +77,11 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
         val hub = requireNotNull(DirectPaths.hubOf(t))
         val vpn = vpnFor(t, hub)
         val body = MeshDirectory.request(hub, "GET", "/v1/mesh/directory", socket = vpn.socketFactory.createSocket(),
-            timeout = 5000, limit = 1_048_576)
+            timeout = 5000, limit = 1_048_576, deadline = SystemClock.elapsedRealtime() + 8000)
         check(cm.activeNetwork == vpn)
-        MeshDirectory.parse(body)
+        val dir = MeshDirectory.parse(body)
+        if (t.isNebula || dir.sites.isEmpty()) dir.copy(sites = emptyList())
+        else dir.copy(sampledAt = SystemClock.elapsedRealtime())
     }
 
     fun probe(t: TunnelConfig, ip: String): String {
@@ -88,9 +95,13 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     }
 
     suspend fun refresh(t: TunnelConfig, dir: MeshDirectory.Directory?, run: SmartPlan) {
-        val old = choice(t.id).first() ?: return
+        val old = choice(t.id).first() ?: run {
+            require(run.sites.isEmpty()) { "Site selection removed." }
+            return
+        }
         val fresh = dir?.let { Selection.from(t, old.mode, it).copy(failover = old.failover) } ?: old
-        val changed = dir == null || old.failover && old.at == 0L || fresh.copy(at = old.at) != old
+        val changed = dir == null || old.failover && old.at == 0L || fresh.copy(at = old.at) != old ||
+            run.sites.isNotEmpty() && runCatching { plan(t, old, sites = run.sites, approval = dir) != run }.getOrDefault(true)
         if (active.value?.second === run && (changed || fresh.at - old.at >= 120_000)) {
             // Invalidate rather than silently accepting a changed grant (especially filtered DNS).
             val next = if (changed) old.copy(at = 0) else fresh

@@ -37,12 +37,16 @@ enum class Mode(val label: String) {
 }
 
 data class SmartPlan(val mode: Mode, val routes: List<String>, val dns: String, val mesh: List<String>, val nebula: Nebula.Profile? = null,
-    private val pair: Gateway? = null, private val failover: Boolean = false) {
+    private val pair: Gateway? = null, private val failover: Boolean = false,
+    val sites: List<MeshDirectory.Site> = emptyList()) {
     val gateway = pair.takeIf { failover }
 
     fun wireGuard(c: Config) = c.copy(
         `interface` = c.`interface`.copy(dns = dns),
-        peers = pair?.peers(c.peers, null) ?: listOf(c.peers.single().copy(allowedIPs = routes.joinToString())),
+        peers = pair?.peers(c.peers, null)?.map { peer ->
+            if (sites.isNotEmpty() && peer.allowedIPs.orEmpty().split(',').map(String::trim).containsAll(pair.lan))
+                peer.copy(allowedIPs = peer.allowedIPs + ", " + sites.joinToString { it.cidr }) else peer
+        } ?: listOf(c.peers.single().copy(allowedIPs = routes.joinToString())),
     )
 
     fun allowsDirect(ip: String) = mode == Mode.GAMING && runCatching {
@@ -127,18 +131,49 @@ fun TunnelConfig.smartPlan(requested: Mode, dir: MeshDirectory.Directory, truste
     return SmartPlan(mode, routes, hub, mesh, run, pair, failover)
 }
 
+internal fun MeshDirectory.Directory.siteWarnings(t: TunnelConfig, visited: List<String>): Map<String, String?> {
+    require(visited.isNotEmpty()) { "Connect to a network to check for conflicts." }
+    val enrolled = t.getConfig().peers.flatMap { it.allowedIPs.orEmpty().split(',').map(String::trim) }
+    val reserved = (routing?.mesh.orEmpty() + routing?.lan.orEmpty() + enrolled + visited + "$selfIp/32")
+        .distinct().filterNot { it.endsWith("/0") }.map { Prefix(it, false) }
+    // ponytail: pairwise intersection is bounded at 512 sites; use a prefix tree for larger directories.
+    val subnets = sites.map { Prefix(it.cidr) }
+    return sites.indices.associate { i ->
+        val site = sites[i]
+        val subnet = subnets[i]
+        val conflict = reserved.firstOrNull { subnet.overlaps(it) } ?: subnets.firstOrNull { it !== subnet && subnet.overlaps(it) }
+        site.name to when {
+            site.router == selfName -> "This router owns ${site.name}."
+            conflict != null -> "${site.name} overlaps ${conflict.text}."
+            else -> null
+        }
+    }
+}
+
 /** Only the selected policy and its short-lived routing grant, never device lists, URLs or credentials. */
 @kotlinx.serialization.Serializable
 data class Selection(
     val mode: Mode, val identity: String, val at: Long, val name: String, val ip: String,
     val lan: Boolean, val exit: Boolean, val routing: MeshDirectory.Routing?, val failover: Boolean = false,
 ) {
-    fun plan(t: TunnelConfig, trusted: Boolean, visited: List<String>, now: Long = System.currentTimeMillis()): SmartPlan {
-        require(now - at in 0..600_000 && identity == identityOf(t)) {
+    fun plan(t: TunnelConfig, trusted: Boolean, visited: List<String>, now: Long = System.currentTimeMillis(),
+        sites: List<MeshDirectory.Site> = emptyList(), approval: MeshDirectory.Directory? = null): SmartPlan {
+        require(at > 0 && now - at in 0..600_000 && identity == identityOf(t)) {
             "Routing grant expired or enrollment changed. Revert in Mesh and reconnect to refresh."
         }
-        return t.smartPlan(mode, MeshDirectory.Directory(ip, false, emptyList(), selfName = name, selfLan = lan,
+        val base = t.smartPlan(mode, MeshDirectory.Directory(ip, false, emptyList(), selfName = name, selfLan = lan,
             selfExit = exit, routing = routing), trusted, visited, failover)
+        if (sites.isEmpty()) return base
+        require(mode == Mode.AWAY && !failover && !t.isNebula) { "Use WireGuard Away with failover off for sites." }
+        require(approval != null && lan && approval.grants.isEmpty() && !routing?.mesh.isNullOrEmpty() &&
+            from(t, mode, approval, at) == this) { "Refresh the full LAN grant first." }
+        require(sites.distinct().size == sites.size && sites.size + base.routes.size <= 512)
+        val warnings = approval.siteWarnings(t, visited)
+        for (site in sites) {
+            require(approval.sites.singleOrNull { it.name == site.name }?.approval == site) { "Site approval changed. Refresh and review." }
+            require(warnings[site.name] == null) { warnings.getValue(site.name).orEmpty() }
+        }
+        return base.copy(routes = base.routes + sites.map { it.cidr }, sites = sites)
     }
 
     companion object {

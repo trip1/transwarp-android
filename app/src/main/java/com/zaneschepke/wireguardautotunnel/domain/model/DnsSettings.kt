@@ -18,4 +18,12 @@ data class DnsSettings(
     val localSuffixes: String? = null,
     val foreignDnsPolicy: ForeignDnsPolicy = ForeignDnsPolicy.Redirect,
     val splitSuffixTarget: SplitDnsSuffixTarget = SplitDnsSuffixTarget.System,
-)
+) {
+    fun meshPreset() = copy(
+        tunnelDnsMode = TunnelDnsMode.Split,
+        tunnelDnsProtocol = TunnelDnsProtocol.Plain,
+        localSuffixes = "mesh, lab, gofire, home.arpa",
+        splitSuffixTarget = SplitDnsSuffixTarget.Tunnel,
+        useTunnelDnsServersInSplit = true,
+    )
+}

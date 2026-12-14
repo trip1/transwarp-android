@@ -5,6 +5,7 @@ import com.zaneschepke.wireguardautotunnel.util.network.GatewayWatch
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
 import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
+import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -192,7 +193,14 @@ class TunnelCoordinator(
             networkMonitor.connectivityStateFlow.value?.activeNetwork?.network
         }
 
-    private val directPaths = DirectPaths(scope, backendStatus, tunnelProvider, routing, ::watchGateway)
+    private val directPaths = DirectPaths(scope, backendStatus, tunnelProvider, routing, ::watchGateway) { id, plan ->
+        tunnelMutex.withLock {
+            if (routing.active.value?.second === plan) withContext(NonCancellable) {
+                stopTunnelInternal(id, TunnelActionSource.USER)
+                _errors.emit(TunnelErrorEvent.InternalFailure(id, "Site approval unavailable or routes changed. Reconnect and review Away sites."))
+            }
+        }
+    }
 
     private suspend fun watchGateway(t: TunnelConfig, plan: SmartPlan) {
         val gateway = requireNotNull(plan.gateway)
@@ -509,11 +517,14 @@ class TunnelCoordinator(
                 val running = t.id in activeIds()
                 val old = routing.choice(t.id).first()
                 val oldTrust = routing.trusted
+                // Site approval is one-use. Only ordinary Away survives a restart.
+                val sites = preview?.sites.orEmpty()
+                val approval = if (sites.isNotEmpty() && running) routing.directory(t) else null
                 val next = mode?.let {
                     require(running) { "Connect this tunnel first to verify its grants." }
-                    val fresh = Selection.from(t, it, routing.directory(t)).copy(failover = preview?.gateway != null)
+                    val fresh = Selection.from(t, it, approval ?: routing.directory(t)).copy(failover = preview?.gateway != null)
                     require(network == routing.current && (mode != Mode.HOME || network != null)) { "Network changed. Check again." }
-                    require(checkedPlan(t, fresh, mode == Mode.HOME) == preview) { "Routes changed. Review the new preview before applying." }
+                    require(checkedPlan(t, fresh, mode == Mode.HOME, sites, approval) == preview) { "Routes changed. Review the new preview before applying." }
                     fresh
                 }
                 currentCoroutineContext().ensureActive()
@@ -526,10 +537,11 @@ class TunnelCoordinator(
                         markUserOverride()
                         try {
                             stopTunnelInternal(t.id, TunnelActionSource.USER)
-                            check(startTunnelInternal(t, TunnelActionSource.USER))
+                            check(startTunnelInternal(t, TunnelActionSource.USER, sites = sites, approval = approval))
                         } catch (e: Exception) {
                             routing.save(t.id, old)
                             routing.trusted = oldTrust?.takeIf { it.second == routing.current }
+                            if (sites.isNotEmpty()) return@withContext "Sites not activated. Reconnect and review Away sites."
                             if (!startTunnelInternal(t, TunnelActionSource.USER)) return@withContext "Restore failed. Check VPN settings and reconnect."
                             return@withContext "Change failed. Previous routing restored."
                         }
@@ -543,23 +555,30 @@ class TunnelCoordinator(
     private fun MonitoringSettings.forMode(mode: Mode?) = if (mode == Mode.BATTERY)
         copy(tunnelStatisticsPollInterval = tunnelStatisticsPollInterval.coerceAtLeast(15)) else this
 
-    private suspend fun checkedPlan(t: TunnelConfig, selection: Selection?, home: Boolean = routing.trusted == (t.id to routing.current)): SmartPlan? {
-        if (selection == null) return null
+    private suspend fun checkedPlan(t: TunnelConfig, selection: Selection?,
+        home: Boolean = routing.trusted == (t.id to routing.current), sites: List<MeshDirectory.Site> = emptyList(),
+        approval: MeshDirectory.Directory? = null): SmartPlan? {
+        if (selection == null) {
+            require(sites.isEmpty())
+            return null
+        }
         val settings = getSnapshot().general
         require(settings.tunnelMode == TunnelMode.VPN && !settings.isGlobalSplitTunnelEnabled) {
             "Select VPN mode and disable global app splitting before using Smart Routing."
         }
-        return routing.plan(t, selection, home)
+        return routing.plan(t, selection, home, sites, approval)
     }
 
     private suspend fun startTunnelInternal(
         tunnelConfig: TunnelConfig,
         source: TunnelActionSource,
         ladderStep: Int = 0,
+        sites: List<MeshDirectory.Site> = emptyList(),
+        approval: MeshDirectory.Directory? = null,
         beforeStart: suspend () -> Unit = {},
     ): Boolean {
         val plan = try {
-            checkedPlan(tunnelConfig, routing.choice(tunnelConfig.id).first())
+            checkedPlan(tunnelConfig, routing.choice(tunnelConfig.id).first(), sites = sites, approval = approval)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             _errors.emit(TunnelErrorEvent.InternalFailure(tunnelConfig.id, routingMessage(e)))
@@ -605,7 +624,11 @@ class TunnelCoordinator(
             } else config
 
         val runConfig = plan?.wireGuard(reconciled) ?: reconciled
-        val tunnelDnsConfig = if (plan == null) dnsSettings.toTunnelDnsConfigOrNull(runConfig) else null
+        val tunnelDnsConfig = when {
+            plan == null -> dnsSettings.toTunnelDnsConfigOrNull(runConfig)
+            plan.sites.isNotEmpty() -> DnsSettings().meshPreset().toTunnelDnsConfigOrNull(runConfig)
+            else -> null
+        }
         val outerConfig = resolveOuterConfig(tunnelConfig, globalConfig, policy)
 
         val backendMode =
