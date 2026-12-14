@@ -1,5 +1,6 @@
 package com.zaneschepke.wireguardautotunnel.core.orchestration
 
+import com.zaneschepke.wireguardautotunnel.util.network.Mode
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -35,6 +36,7 @@ class DirectPaths(
     private val status: StateFlow<BackendStatus>,
     private val provider: TunnelProvider,
     private val routing: SmartRoutes,
+    private val watchGateway: suspend (TunnelConfig, SmartPlan) -> Unit,
 ) {
     private val jobs = ConcurrentHashMap<Int, Job>()
 
@@ -43,11 +45,15 @@ class DirectPaths(
         val hub = hubOf(tunnel) ?: return
         // Nebula: directory only (Beam picker, Sensor Array); Nebula finds direct paths itself
         routing.active.value = plan?.let { tunnel.id to it }
-        jobs[tunnel.id] = scope.launch { poll(tunnel, hub, liveStats && !tunnel.isNebula, plan) }
+        jobs[tunnel.id] = scope.launch {
+            if (plan?.gateway != null) launch(Dispatchers.IO) { watchGateway(tunnel, plan) }
+            poll(tunnel, hub, liveStats && !tunnel.isNebula && plan?.mode != Mode.AWAY, plan)
+        }
     }
 
     fun stop(id: Int) {
         jobs.remove(id)?.cancel()
+        if (routing.active.value?.first == id) routing.gatewayStatus.value = ""
         routing.active.update { it?.takeUnless { pair -> pair.first == id } }
         _directories.update { it - id }
         _direct.update { it - id }
@@ -61,7 +67,12 @@ class DirectPaths(
         while (scope.isActive) {
             val dir = runCatching {
                 if (plan == null) withContext(Dispatchers.IO) { MeshDirectory.fetch(hub) }
-                else routing.directory(tunnel).also { routing.refresh(tunnel, it, plan) }
+                else try {
+                    routing.directory(tunnel).also { routing.refresh(tunnel, it, plan) }
+                } catch (e: MeshDirectory.HttpError) {
+                    if (plan.gateway != null && e.code in listOf(401, 403)) routing.refresh(tunnel, null, plan)
+                    throw e
+                }
             }.getOrNull()
             currentCoroutineContext().ensureActive()
             if (plan != null && dir == null) _directories.update { it - id }

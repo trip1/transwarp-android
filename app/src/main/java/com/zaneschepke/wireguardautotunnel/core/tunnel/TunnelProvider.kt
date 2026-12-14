@@ -31,7 +31,7 @@ interface TunnelProvider {
     suspend fun updateTunnel(tunnel: Tunnel): Result<Unit>
 
     /** Replace the running device's peers without a restart (mesh direct paths). */
-    suspend fun updatePeers(tunnelId: Int, peers: List<PeerSection>): Result<Unit>
+    suspend fun updatePeers(tunnelId: Int, peers: List<PeerSection>, verify: Boolean = false): Result<Unit>
 
     val backendStatus: StateFlow<BackendStatus>
 

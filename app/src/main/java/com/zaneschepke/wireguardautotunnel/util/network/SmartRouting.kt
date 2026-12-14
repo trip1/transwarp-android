@@ -7,7 +7,7 @@ import java.math.BigInteger
 import java.net.InetAddress
 
 // Numeric literals only. Never resolve a directory-provided name on the visited network.
-private class Prefix(val text: String, privateOnly: Boolean = true) {
+internal class Prefix(val text: String, privateOnly: Boolean = true) {
     private val host = text.substringBefore('/')
     private val bits = text.substringAfter('/', "").toIntOrNull() ?: error("Invalid route prefix")
     private val bytes: ByteArray
@@ -36,10 +36,13 @@ enum class Mode(val label: String) {
     val full get() = this == FULL || this == PRIVACY || this == EMERGENCY
 }
 
-data class SmartPlan(val mode: Mode, val routes: List<String>, val dns: String, val mesh: List<String>, val nebula: Nebula.Profile? = null) {
+data class SmartPlan(val mode: Mode, val routes: List<String>, val dns: String, val mesh: List<String>, val nebula: Nebula.Profile? = null,
+    private val pair: Gateway? = null, private val failover: Boolean = false) {
+    val gateway = pair.takeIf { failover }
+
     fun wireGuard(c: Config) = c.copy(
         `interface` = c.`interface`.copy(dns = dns),
-        peers = listOf(c.peers.single().copy(allowedIPs = routes.joinToString())),
+        peers = pair?.peers(c.peers, null) ?: listOf(c.peers.single().copy(allowedIPs = routes.joinToString())),
     )
 
     fun allowsDirect(ip: String) = mode == Mode.GAMING && runCatching {
@@ -48,12 +51,16 @@ data class SmartPlan(val mode: Mode, val routes: List<String>, val dns: String, 
 }
 
 fun TunnelConfig.smartPlan(requested: Mode, dir: MeshDirectory.Directory, trusted: Boolean = false,
-    visited: List<String> = emptyList()): SmartPlan {
+    visited: List<String> = emptyList(), failover: Boolean = false): SmartPlan {
+    val config = getConfig()
+    val paired = failover || !isNebula && config.peers.size > 1 && requested == Mode.AWAY
+    require(!paired || requested == Mode.AWAY && dir.selfLan && !dir.routing?.lan.isNullOrEmpty()) {
+        "Gateway failover requires Away and a full LAN grant."
+    }
     val mode = if (requested == Mode.HOME && !trusted) Mode.AWAY else requested
     val hub = requireNotNull(DirectPaths.hubOf(this)) { "Restore the enrolled hub DNS." }
     require(':' !in hub) { "Restore the enrolled IPv4 hub." }
     val gateway = Prefix("$hub/32")
-    val config = getConfig()
     require(dir.selfName == MeshEnroll.header(quickConfig, "Name") && dir.selfIp in Beam.interfaceAddresses(config.`interface`.address)) {
         "Directory identity changed. Reconnect this enrollment."
     }
@@ -66,8 +73,9 @@ fun TunnelConfig.smartPlan(requested: Mode, dir: MeshDirectory.Directory, truste
     val neb = if (isNebula) Nebula.parse(nebulaProfile) else null
     require(neb == null || neb.isClient && neb.ip.substringBefore('/') == dir.selfIp) { "Use the enrolled Nebula client role." }
     val native = listOfNotNull(neb?.network, neb?.network6)
-    val allowed = if (neb != null) native + neb.routes.map { it.cidr } else
-        requireNotNull(config.peers.singleOrNull()) { "Use a single enrolled hub." }.allowedIPs.orEmpty().split(',').map(String::trim)
+    val allowed = if (neb != null) native + neb.routes.map { it.cidr } else if (paired)
+        config.peers.flatMap { it.allowedIPs.orEmpty().split(',').map(String::trim) }
+    else requireNotNull(config.peers.singleOrNull()) { "Use a single enrolled hub." }.allowedIPs.orEmpty().split(',').map(String::trim)
     val exit = Nebula.DEFAULT_ROUTE in allowed
     val explicit = allowed.filterNot { it == Nebula.DEFAULT_ROUTE || it == "::/0" || it == "0:0:0:0:0:0:0:0/0" }
     val scopes = explicit.map { Prefix(it) }
@@ -115,28 +123,29 @@ fun TunnelConfig.smartPlan(requested: Mode, dir: MeshDirectory.Directory, truste
     val run = neb?.copy(routes = routes.filterNot { cidr -> native.any { Prefix(it).contains(Prefix(cidr)) } }.map { cidr ->
         neb.routes.first { it.cidr != Nebula.DEFAULT_ROUTE && Prefix(it.cidr).contains(Prefix(cidr)) }.copy(cidr = cidr)
     })
-    return SmartPlan(mode, routes, hub, mesh, run)
+    val pair = if (paired) Gateway.checked(hub, dir.selfIp, lan, mesh, config, run) else null
+    return SmartPlan(mode, routes, hub, mesh, run, pair, failover)
 }
 
 /** Only the selected policy and its short-lived routing grant, never device lists, URLs or credentials. */
 @kotlinx.serialization.Serializable
 data class Selection(
     val mode: Mode, val identity: String, val at: Long, val name: String, val ip: String,
-    val lan: Boolean, val exit: Boolean, val routing: MeshDirectory.Routing?,
+    val lan: Boolean, val exit: Boolean, val routing: MeshDirectory.Routing?, val failover: Boolean = false,
 ) {
     fun plan(t: TunnelConfig, trusted: Boolean, visited: List<String>, now: Long = System.currentTimeMillis()): SmartPlan {
         require(now - at in 0..600_000 && identity == identityOf(t)) {
             "Routing grant expired or enrollment changed. Revert in Mesh and reconnect to refresh."
         }
         return t.smartPlan(mode, MeshDirectory.Directory(ip, false, emptyList(), selfName = name, selfLan = lan,
-            selfExit = exit, routing = routing), trusted, visited)
+            selfExit = exit, routing = routing), trusted, visited, failover)
     }
 
     companion object {
         private fun identityOf(t: TunnelConfig): String {
             val profile = if (t.isNebula) Nebula.parse(t.nebulaProfile) else null
             val c = t.getConfig()
-            val authority = profile?.caPem ?: c.peers.single().publicKey
+            val authority = profile?.caPem ?: c.peers.joinToString(",") { it.publicKey }
             return MeshBridge.id("${t.id}|$authority|${DirectPaths.hubOf(t)}|${c.`interface`.privateKey}")
         }
 

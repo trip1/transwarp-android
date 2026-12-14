@@ -275,6 +275,8 @@ private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, a
     val routing = coordinator.routing
     val saved by remember(t.id) { routing.choice(t.id) }.collectAsState(initial = null)
     val network by routing.network.collectAsState(initial = routing.current)
+    val status by routing.gatewayStatus.collectAsState()
+    var failover by remember(t.id) { mutableStateOf(false) }
     var expanded by remember(t.id) { mutableStateOf(false) }
     var mode by remember(t.id) { mutableStateOf<Mode?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -286,7 +288,8 @@ private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, a
             active != null -> "${active.routes.joinToString()} · VPN DNS ${active.dns}"
             saved != null -> "Saved for next connection. If grants expire, revert and reconnect to refresh."
             else -> "Preview a mode or keep the original tunnel settings."
-        }) }, onClick = { expanded = !expanded; mode = saved?.mode; message = "" })
+        }) }, onClick = { expanded = !expanded; mode = saved?.mode; failover = saved?.failover == true; message = "" })
+    if (active?.gateway != null) DescriptionText(status.ifEmpty { "Checking LAN gateways…" })
     if (!expanded) return
     Column(Modifier.padding(horizontal = 16.dp)) {
         DescriptionText("Applying restarts this VPN and uses the displayed DNS instead of app overrides. For protection during restarts, enable Android’s Block connections without VPN.")
@@ -295,12 +298,17 @@ private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, a
                 enabled = !busy, onClick = { mode = item; message = "" })
         }
         val selected = mode
-        val preview = remember(t, selected, dir, network) {
+        if (selected == Mode.AWAY) {
+            SurfaceRow(title = "Automatic LAN failover · ${if (failover) "On" else "Off"}", selected = failover,
+                description = { DescriptionText("Full LAN grant and enrolled standby required. Direct LAN IPs only; DNS stays on primary.") },
+                enabled = !busy, onClick = { failover = !failover; message = "" })
+        }
+        val preview = remember(t, selected, dir, network, failover) {
             runCatching {
                 if (selected == null) null else {
                     requireNotNull(dir) { "Connect and wait for the mesh directory first." }
                     require(selected != Mode.HOME || network != null) { "Connect to the trusted network first." }
-                    routing.plan(t, Selection.from(t, selected, dir), home = selected == Mode.HOME)
+                    routing.plan(t, Selection.from(t, selected, dir).copy(failover = selected == Mode.AWAY && failover), home = selected == Mode.HOME)
                 }
             }
         }

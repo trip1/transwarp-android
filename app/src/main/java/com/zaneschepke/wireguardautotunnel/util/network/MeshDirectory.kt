@@ -103,7 +103,7 @@ object MeshDirectory {
 
     /** Blocking HTTP/1.0 to the hub's directory listener (source-IP auth over the tunnel); the 2xx body. */
     fun request(hub: String, method: String, path: String, json: String? = null,
-        socket: Socket = Socket(), timeout: Int = 15_000, limit: Int = Int.MAX_VALUE): String =
+        socket: Socket = Socket(), timeout: Int = 15_000, limit: Int = Int.MAX_VALUE, deadline: Long? = null): String =
         socket.use { s ->
             s.connect(InetSocketAddress(hub, PORT), minOf(timeout, 5_000))
             s.soTimeout = timeout
@@ -116,6 +116,11 @@ object MeshDirectory {
             val input = s.getInputStream()
             val buffer = ByteArray(8192)
             while (true) {
+                if (deadline != null) {
+                    val left = deadline - android.os.SystemClock.elapsedRealtime()
+                    if (left <= 0) throw java.net.SocketTimeoutException()
+                    s.soTimeout = minOf(timeout.toLong(), left).toInt()
+                }
                 val count = input.read(buffer)
                 if (count < 0) break
                 require(count <= limit - bytes.size())

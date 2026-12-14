@@ -71,7 +71,7 @@ class TunnelBackendProvider(
 
     // Backend has no public peer update; its engine does (UAPI replace_peers, used by its own recovery). Fields kept
     // by name in proguard-rules.pro.
-    override suspend fun updatePeers(tunnelId: Int, peers: List<PeerSection>): Result<Unit> = runCatching {
+    override suspend fun updatePeers(tunnelId: Int, peers: List<PeerSection>, verify: Boolean): Result<Unit> = runCatching {
         fun field(name: String) =
             runCatching { TunnelBackend::class.java.getDeclaredField(name).apply { isAccessible = true }.get(backend) }.getOrNull()
         // TunnelEngine is Kotlin-internal: call its suspend updatePeers(handle, mode, peers) reflectively
@@ -81,8 +81,26 @@ class TunnelBackendProvider(
             ?: (field("byHandle") as? Map<*, *>)?.entries?.firstOrNull { it.value == tunnelId }?.key as? Int
             ?: error("tunnel $tunnelId not running")
         val mode = backendStatus.value.activeTunnels[tunnelId]?.mode ?: error("tunnel $tunnelId has no mode")
+        // The engine drops the native update result. Read back actual peer ownership for gateway changes,
+        // including after backend recovery, without depending on the optional statistics monitor.
+        suspend fun matches(): Boolean {
+            val read = engine.javaClass.methods.first { it.name == "getActiveConfig" && it.parameterCount == 3 }
+            val active = suspendCoroutineUninterceptedOrReturn<com.wgtunnel.parser.ActiveConfig?> { cont ->
+                read.invoke(engine, handle, mode, cont)
+            } ?: return false
+            fun routes(csv: String?) = csv.orEmpty().split(',').map {
+                val prefix = it.trim()
+                val host = prefix.substringBefore('/')
+                if (':' in host && host.matches(Regex("[0-9a-fA-F:]+")))
+                    java.net.InetAddress.getByName(host).hostAddress + "/" + prefix.substringAfter('/')
+                else prefix
+            }.toSet()
+            return active.peers.associate { it.publicKey to routes(it.allowedIPs) } ==
+                peers.associate { it.publicKey to routes(it.allowedIPs) }
+        }
+        if (verify && matches()) return@runCatching
         val m = engine.javaClass.methods.first { it.name == "updatePeers" && it.parameterCount == 4 }
         suspendCoroutineUninterceptedOrReturn<Any?> { cont -> m.invoke(engine, handle, mode, peers, cont) }
-        Unit
+        if (verify) check(matches())
     }
 }

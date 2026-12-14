@@ -1,5 +1,7 @@
 package com.zaneschepke.wireguardautotunnel.core.orchestration
 
+import android.os.SystemClock
+import com.zaneschepke.wireguardautotunnel.util.network.GatewayWatch
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
 import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
@@ -190,7 +192,61 @@ class TunnelCoordinator(
             networkMonitor.connectivityStateFlow.value?.activeNetwork?.network
         }
 
-    private val directPaths = DirectPaths(scope, backendStatus, tunnelProvider, routing)
+    private val directPaths = DirectPaths(scope, backendStatus, tunnelProvider, routing, ::watchGateway)
+
+    private suspend fun watchGateway(t: TunnelConfig, plan: SmartPlan) {
+        val gateway = requireNotNull(plan.gateway)
+        val watch = GatewayWatch(gateway)
+        val id = t.id
+        var applied: String? = null
+        suspend fun apply(host: String?) {
+            if (plan.nebula != null) {
+                val yaml = t.nebulaYaml(gateway.profile(plan.nebula, host))
+                withContext(Nebula.dispatcher) { Nebmobile.reload(yaml) }
+            } else {
+                val base = requireNotNull(tunnelProvider.backendStatus.value.activeTunnels[id]?.mode?.config)
+                tunnelProvider.updatePeers(id, gateway.peers(base.peers, host), verify = true).getOrThrow()
+            }
+        }
+        while (true) {
+            val start = SystemClock.elapsedRealtime()
+            val context = currentCoroutineContext()
+            watch.poll(start) { ip ->
+                context.ensureActive()
+                routing.probe(t, ip)
+            }
+            tunnelMutex.withLock {
+                if (routing.active.value?.second !== plan || id !in activeIds()) return
+                val valid = runCatching {
+                    tunnelRepository.getById(id) == t && checkedPlan(t, routing.choice(id).first()) == plan
+                }.getOrDefault(false)
+                currentCoroutineContext().ensureActive()
+                if (!valid || SystemClock.elapsedRealtime() - start > 8000) watch.reset()
+                // A recovery bounce can reinstall the original WG peers. Verify standby ownership every tick.
+                if (applied != watch.standby || applied != null && !t.isNebula) withContext(NonCancellable) {
+                    try {
+                        apply(watch.standby)
+                        applied = watch.standby
+                    } catch (e: Exception) {
+                        Timber.w(e, "Gateway change failed; restoring primary")
+                        watch.reset()
+                        try {
+                            apply(null)
+                            applied = null
+                        } catch (_: Exception) {
+                            // Never leave a partially applied or revoked standby running.
+                            stopTunnelInternal(id, TunnelActionSource.USER)
+                            if (valid) startTunnelInternal(t, TunnelActionSource.USER)
+                        }
+                    }
+                }
+                if (routing.active.value?.second !== plan) return
+                routing.gatewayStatus.value = if (valid) watch.status else "LAN failover disarmed · refresh enrollment or grants"
+                if (!valid) return
+            }
+            delay((10_000L - (SystemClock.elapsedRealtime() - start)).coerceAtLeast(3000L))
+        }
+    }
 
     /**
      * Nebula auto-renew (Phase 34): the running Nebula tunnel calls the hub's renew route on start and every 6 h (half
@@ -237,7 +293,8 @@ class TunnelCoordinator(
         if (NebulaVpnService.active.value?.first != t.id) return expiresMs
         val active = routing.active.value?.takeIf { it.first == t.id }?.second?.nebula ?: t.nebulaRunProfile()
         val next = checkedPlan(updated, routing.choice(t.id).first())?.nebula ?: updated.nebulaRunProfile()
-        if (next.sameVpn(active)) {
+        // A changed enrollment invalidates both the running gateway pins and any in-flight probe.
+        if (next.sameVpn(active) && routing.active.value?.second?.gateway == null) {
             val yaml = updated.nebulaYaml(next)
             val reloaded = withContext(Nebula.dispatcher) { runCatching { Nebmobile.reload(yaml) } }
             if (reloaded.isSuccess) return expiresMs.also { Timber.i("Nebula ${t.name} reloaded in place") }
@@ -454,7 +511,7 @@ class TunnelCoordinator(
                 val oldTrust = routing.trusted
                 val next = mode?.let {
                     require(running) { "Connect this tunnel first to verify its grants." }
-                    val fresh = Selection.from(t, it, routing.directory(t))
+                    val fresh = Selection.from(t, it, routing.directory(t)).copy(failover = preview?.gateway != null)
                     require(network == routing.current && (mode != Mode.HOME || network != null)) { "Network changed. Check again." }
                     require(checkedPlan(t, fresh, mode == Mode.HOME) == preview) { "Routes changed. Review the new preview before applying." }
                     fresh

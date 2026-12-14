@@ -36,6 +36,7 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     val network = monitor.connectivityStateFlow.map { it?.activeNetwork?.network }.distinctUntilChanged()
     val current get() = monitor.connectivityStateFlow.value?.activeNetwork?.network
     @Volatile var trusted: Pair<Int, android.net.Network>? = null
+    val gatewayStatus = MutableStateFlow("")
     val active = MutableStateFlow<Pair<Int, SmartPlan>?>(null)
 
     @Suppress("DEPRECATION")
@@ -57,24 +58,39 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     }
 
     /** The directory uses source IP auth. Never use an underlay HTTP response as a routing grant. */
-    suspend fun directory(t: TunnelConfig) = withContext(Dispatchers.IO) {
-        val hub = requireNotNull(DirectPaths.hubOf(t))
+    private fun vpnFor(t: TunnelConfig, hub: String): android.net.Network {
         require(android.util.Patterns.IP_ADDRESS.matcher(hub).matches())
         val vpn = requireNotNull(cm.activeNetwork)
         require(cm.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
         val links = requireNotNull(cm.getLinkProperties(vpn))
         val local = Beam.interfaceAddresses(t.getConfig().`interface`.address)
         require(links.linkAddresses.any { it.address.hostAddress in local } && links.routes.any { it.matches(InetAddress.getByName(hub)) })
+        return vpn
+    }
+
+    suspend fun directory(t: TunnelConfig) = withContext(Dispatchers.IO) {
+        val hub = requireNotNull(DirectPaths.hubOf(t))
+        val vpn = vpnFor(t, hub)
         val body = MeshDirectory.request(hub, "GET", "/v1/mesh/directory", socket = vpn.socketFactory.createSocket(),
             timeout = 5000, limit = 1_048_576)
         check(cm.activeNetwork == vpn)
         MeshDirectory.parse(body)
     }
 
-    suspend fun refresh(t: TunnelConfig, dir: MeshDirectory.Directory, run: SmartPlan) {
+    fun probe(t: TunnelConfig, ip: String): String {
+        val vpn = vpnFor(t, ip)
+        return try {
+            MeshDirectory.request(ip, "GET", "/v1/mesh/gateway", socket = vpn.socketFactory.createSocket(),
+                timeout = 2000, limit = 32768, deadline = android.os.SystemClock.elapsedRealtime() + 3000)
+        } finally {
+            check(cm.activeNetwork == vpn)
+        }
+    }
+
+    suspend fun refresh(t: TunnelConfig, dir: MeshDirectory.Directory?, run: SmartPlan) {
         val old = choice(t.id).first() ?: return
-        val fresh = Selection.from(t, old.mode, dir)
-        val changed = fresh.copy(at = old.at) != old
+        val fresh = dir?.let { Selection.from(t, old.mode, it).copy(failover = old.failover) } ?: old
+        val changed = dir == null || old.failover && old.at == 0L || fresh.copy(at = old.at) != old
         if (active.value?.second === run && (changed || fresh.at - old.at >= 120_000)) {
             // Invalidate rather than silently accepting a changed grant (especially filtered DNS).
             val next = if (changed) old.copy(at = 0) else fresh
