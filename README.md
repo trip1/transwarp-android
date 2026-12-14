@@ -31,6 +31,15 @@ mesh features above.
 - **IPv6 Endpoints:** Automatically upgrade to IPv6 endpoints or fall back to IPv4 based on network conditions without requiring a restart.
 - **Android TV Support:** Full support for nearly all features on Android TV.
 
+## Cargo Bay
+
+Open **Mesh → Cargo Bay → Browse roots** on the enrolled Android VPN. The hub must enable Cargo and grant this device LAN and member access. Older hubs return 404. Roots are dedicated exports on the hub, including operator-mounted SMB/WebDAV shares. Android never accepts a mount URL or NAS credentials. Proxy-only mode, excluded apps and IPv6-only hubs are unsupported.
+
+- **Upload file** or **Sync folder here** uses the Android picker. Sync copies the selected local folder’s contents once, recursively, into the displayed export directory. Identical files are skipped; conflicts are counted, never replaced. No deletions or empty-directory creation. Use regular, seekable files (1 GiB each) from local storage, Downloads or Media. Trees require the system external-storage provider, up to 4,096 entries and 64 levels. Hidden, unsafe or overlong names are unsupported. Run a new sync to include later changes.
+- **Transfers** uses WorkManager, not a continuously running service. Android may defer or interrupt work. Reconnect the same enrollment and use Cancel / Retry to resume. Uploads need continued read permission and unchanged content. Downloads are published privately only after size and SHA-256 verification. Use **Share file** to export a verified copy. **Remove** discards the record, local copy or partial and unused picker permission, not a hub file. Remove records before replacing an enrollment; a new enrollment cannot access the old queue.
+- **Copy 15 min link** and **Paste member link and download** work only for eligible members on the same hub. Links are read-only and expire on hub restart or content change. Clipboard send and copy are manual, plain text only (64 KiB), shared with all Cargo members for five minutes. Expiration on the hub does not clear the Android clipboard.
+- **Beam** sends directly to an online peer running a receiver. Keep Cargo open during this foreground transfer (512 MiB max); it does not use the resumable NAS queue.
+
 ## Building
 
 The app consumes published [core](https://github.com/wgtunnel/core) artifacts from Maven Central by default (`libs.bundles.wgtunnel.core`). That is enough for most app-only work.

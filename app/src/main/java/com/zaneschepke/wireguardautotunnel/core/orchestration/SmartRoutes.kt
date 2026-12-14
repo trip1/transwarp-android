@@ -37,6 +37,7 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     val network = monitor.connectivityStateFlow.map { it?.activeNetwork?.network }.distinctUntilChanged()
     val current get() = monitor.connectivityStateFlow.value?.activeNetwork?.network
     @Volatile var trusted: Pair<Int, android.net.Network>? = null
+    @Volatile internal var cargoSession: Pair<Int, String>? = null
     val gatewayStatus = MutableStateFlow("")
     val active = MutableStateFlow<Pair<Int, SmartPlan>?>(null)
 
@@ -63,7 +64,7 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     }
 
     /** The directory uses source IP auth. Never use an underlay HTTP response as a routing grant. */
-    private fun vpnFor(t: TunnelConfig, hub: String): android.net.Network {
+    internal fun vpnFor(t: TunnelConfig, hub: String): android.net.Network {
         require(android.util.Patterns.IP_ADDRESS.matcher(hub).matches())
         val vpn = requireNotNull(cm.activeNetwork)
         require(cm.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)

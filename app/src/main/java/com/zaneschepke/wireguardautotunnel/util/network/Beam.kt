@@ -31,6 +31,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okio.buffer
+import okio.sink
+import okio.source
 import timber.log.Timber
 
 /**
@@ -67,14 +70,15 @@ object Beam {
         address.orEmpty().split(',').map { it.trim().substringBefore('/') }.filter { it.isNotEmpty() }
 
     /** Blocking. Raw socket because cleartext HTTP is blocked for OkHttp at this targetSdk. */
-    fun send(host: String, name: String, length: Long, body: InputStream): Int {
-        Socket().use { s ->
+    fun send(host: String, name: String, length: Long, body: InputStream, socket: Socket = Socket()): Int {
+        socket.use { s ->
             s.connect(InetSocketAddress(host, PORT), 10_000)
             s.soTimeout = 60_000
-            val out = s.getOutputStream().buffered()
+            val out = s.sink().buffer()
+            out.timeout().timeout(60, java.util.concurrent.TimeUnit.SECONDS)
             val path = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
             out.write("PUT /$path HTTP/1.1\r\nHost: $host:$PORT\r\nContent-Length: $length\r\nConnection: close\r\n\r\n".toByteArray())
-            body.copyTo(out)
+            out.write(body.source(), length)
             out.flush()
             val status = readLine(s.getInputStream()) ?: error("no response")
             return status.split(' ').getOrNull(1)?.toIntOrNull() ?: error("bad response: $status")

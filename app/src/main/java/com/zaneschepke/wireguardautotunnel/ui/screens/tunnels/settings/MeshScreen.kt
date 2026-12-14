@@ -103,6 +103,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
     ) {
         SmartRoutingPanel(tunnel, coordinator, active, dir.takeIf { uiState.isRunning })
+        key(tunnel, uiState.isRunning) { CargoPanel(tunnel, coordinator, uiState.isRunning) }
         key(tunnel, uiState.isRunning) {
             AstrometricsPanel(uiState, hub, profile?.addresses ?: config?.`interface`?.address,
                 if (profile != null) Nebula.MTU else config?.`interface`?.mtu, routes)

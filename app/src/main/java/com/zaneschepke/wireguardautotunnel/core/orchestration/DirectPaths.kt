@@ -1,5 +1,6 @@
 package com.zaneschepke.wireguardautotunnel.core.orchestration
 
+import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
 import kotlinx.coroutines.currentCoroutineContext
@@ -48,6 +49,7 @@ class DirectPaths(
         val hub = hubOf(tunnel) ?: return
         // Nebula: directory only (Beam picker, Sensor Array); Nebula finds direct paths itself
         routing.active.value = plan?.let { tunnel.id to it }
+        routing.cargoSession = tunnel.id to Selection.identityOf(tunnel)
         jobs[tunnel.id] = scope.launch {
             if (plan?.gateway != null) launch(Dispatchers.IO) { watchGateway(tunnel, plan) }
             poll(tunnel, hub, liveStats && !tunnel.isNebula && plan?.mode != Mode.AWAY, plan)
@@ -56,6 +58,7 @@ class DirectPaths(
 
     fun stop(id: Int) {
         jobs.remove(id)?.cancel()
+        if (routing.cargoSession?.first == id) routing.cargoSession = null
         if (routing.active.value?.first == id) routing.gatewayStatus.value = ""
         routing.active.update { it?.takeUnless { pair -> pair.first == id } }
         _directories.update { it - id }

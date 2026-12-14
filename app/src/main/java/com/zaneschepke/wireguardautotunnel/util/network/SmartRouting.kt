@@ -177,7 +177,7 @@ data class Selection(
     }
 
     companion object {
-        private fun identityOf(t: TunnelConfig): String {
+        internal fun identityOf(t: TunnelConfig): String {
             val profile = if (t.isNebula) Nebula.parse(t.nebulaProfile) else null
             val c = t.getConfig()
             val authority = profile?.caPem ?: c.peers.joinToString(",") { it.publicKey }
