@@ -13,14 +13,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import chat.warpsignal.nebmobile.Nebmobile
 import com.wgtunnel.parser.ActiveConfig
 import com.wgtunnel.parser.Config
 import com.zaneschepke.wireguardautotunnel.R
@@ -32,14 +29,8 @@ import com.zaneschepke.wireguardautotunnel.ui.theme.LcarsCrimson
 import com.zaneschepke.wireguardautotunnel.ui.theme.SilverTree
 import com.zaneschepke.wireguardautotunnel.util.extensions.abbreviateKey
 import com.zaneschepke.wireguardautotunnel.util.extensions.toAgoDisplay
-import com.zaneschepke.wireguardautotunnel.util.network.Nebula
-import com.zaneschepke.wireguardautotunnel.util.network.NetworkUtils
 import com.zaneschepke.wireguardautotunnel.util.network.MeshEnroll
 import com.zaneschepke.wireguardautotunnel.util.network.firstAllowedHost
-import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import org.koin.compose.koinInject
 
 private const val OFFLINE_AFTER_SECONDS = 180L
 
@@ -64,14 +55,7 @@ fun MeshSensorArray(active: ActiveConfig, stored: Config?, route: String? = null
     val direct = DirectPaths.direct.collectAsState().value[tunnelId].orEmpty()
     val context = LocalContext.current
     val clipboard = rememberClipboardHelper()
-    val networkUtils: NetworkUtils = koinInject()
-    val now by
-        produceState(System.currentTimeMillis()) {
-            while (true) {
-                delay(1.seconds)
-                value = System.currentTimeMillis()
-            }
-        }
+    val now = liveClock()
     val style = MaterialTheme.typography.bodySmall
     val color = MaterialTheme.colorScheme.outline
     val expiryDays = remember(stored) { stored?.let { MeshEnroll.expiresInDays(it.asQuickString()) } }
@@ -84,29 +68,7 @@ fun MeshSensorArray(active: ActiveConfig, stored: Config?, route: String? = null
         }
     }
     val hostKeys = remember(peerHosts) { peerHosts.mapNotNull { it.second }.distinct() }
-    val rtts by
-        produceState(emptyMap<String, Double?>(), hostKeys, stored == null) {
-            if (hostKeys.isEmpty()) return@produceState
-            val isNebula = stored == null
-            val acc = mutableMapOf<String, Double?>()
-            while (true) {
-                for (host in hostKeys) {
-                    acc[host] =
-                        if (isNebula) { // Nebula: the app is off its own VPN, so ping through the engine
-                            withContext(Nebula.dispatcher) {
-                                runCatching { Nebmobile.ping(host, Nebula.PING_TIMEOUT_MS).toDouble() }.getOrNull()
-                            }?.takeIf { it >= 0 }
-                        } else {
-                            runCatching { networkUtils.pingWithStats(host, 1) }
-                                .getOrNull()
-                                ?.takeIf { it.isReachable }
-                                ?.rttAvg
-                        }
-                    value = acc.toMap()
-                }
-                delay(10.seconds)
-            }
-        }
+    val rtts = peerRtts(hostKeys, stored == null)
     peerHosts.forEach { (peer, host) ->
         val storedPeer = stored?.peers?.firstOrNull { it.publicKey == peer.publicKey }
         val name = stored?.let { MeshEnroll.peerName(it.headerComments, peer.publicKey) }

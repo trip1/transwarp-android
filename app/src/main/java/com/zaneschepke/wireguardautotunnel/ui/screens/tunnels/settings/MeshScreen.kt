@@ -27,7 +27,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -36,7 +35,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import chat.warpsignal.nebmobile.Nebmobile
 import com.zaneschepke.wireguardautotunnel.MainActivity
 import com.zaneschepke.wireguardautotunnel.R
 import com.zaneschepke.wireguardautotunnel.domain.repository.DnsSettingsRepository
@@ -52,11 +50,9 @@ import com.zaneschepke.wireguardautotunnel.util.network.Astrometrics
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory.PathKind
 import com.zaneschepke.wireguardautotunnel.util.network.Nebula
-import com.zaneschepke.wireguardautotunnel.util.network.NetworkUtils
+import com.zaneschepke.wireguardautotunnel.ui.screens.tunnels.components.peerRtts
 import com.zaneschepke.wireguardautotunnel.viewmodel.TunnelViewModel
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
@@ -74,7 +70,6 @@ fun MeshScreen(viewModel: TunnelViewModel) {
     val direct = DirectPaths.direct.collectAsState().value[tunnel.id].orEmpty()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val networkUtils: NetworkUtils = koinInject()
     val profile = remember(tunnel.nebulaProfile) { tunnel.nebulaProfile.takeIf { it.isNotEmpty() }?.let(Nebula::parse) }
     val config = remember(tunnel) { if (profile == null) tunnel.getRunConfig() else null }
     val coordinator = koinInject<TunnelCoordinator>()
@@ -230,21 +225,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                 val peers = uiState.activeConfig?.peers.orEmpty()
                 val onlineDevices = remember(d) { d.devices.filter { it.meshIp != d.selfIp && it.online } }
                 val targets = remember(onlineDevices) { onlineDevices.map { it.reachable }.distinct() }
-                // one sequential ping loop instead of N parallel loops piling onto the single-thread Nebula.dispatcher
-                val rtts by produceState(emptyMap<String, Double?>(), targets, profile != null, active?.mode) {
-                    val acc = mutableMapOf<String, Double?>()
-                    while (true) {
-                        for (ip in targets) {
-                            acc[ip] = if (profile != null) // the app's sockets bypass the engine's ping path
-                                withContext(Nebula.dispatcher) {
-                                    runCatching { Nebmobile.ping(ip, Nebula.PING_TIMEOUT_MS).toDouble() }.getOrNull()
-                                }?.takeIf { it >= 0 }
-                            else runCatching { networkUtils.pingWithStats(ip, 1) }.getOrNull()?.takeIf { it.isReachable }?.rttAvg
-                            value = acc.toMap()
-                        }
-                        delay(if (active?.mode == Mode.BATTERY) 60.seconds else 10.seconds)
-                    }
-                }
+                val rtts = peerRtts(targets, profile != null, active?.mode == Mode.BATTERY)
                 val fresh = uiState.isRunning && System.currentTimeMillis() - uiState.lastStatsAtMs in 0L..20_000L
                 val homeLan = coordinator.routing.homeLan(tunnel.id)
                 onlineDevices.forEach { dev ->

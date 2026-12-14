@@ -53,6 +53,29 @@ While Mesh is foregrounded, the last 12 recovery events show observed backend do
 on the new network. This includes idle time and stats refresh delay, not handshake duration.
 Missing observations aren't estimated. No extra polling, routing changes or MTU changes (1300).
 
+## Peer UI polling (offline check)
+
+Sensor Array and Mesh Paths cancel sequential RTT scans when their screen leaves
+`RESUMED`. Resume clears old RTTs and starts one fresh scan. Handshake, tunnel
+statistics and live-config clocks follow the same lifecycle. A native ping already
+in progress may finish; cancellation discards its result before the next peer.
+Shared backend status stays live for Beam, widgets, session history and tunnel
+coordination. No changes to grants, routing, keepalives or monitoring intervals.
+
+`UiPollingTest` uses virtual time and two instant fake peers. Pause at 0.5 s,
+stop 5 s later, resume after another 120 s. Counts are dispatches per loop,
+not packets. Baseline: original loop bodies from `039e51ff` with offline probes.
+
+| UI work | Dispatches while paused/stopped, before → after | First dispatch after resume, before → after |
+|---|---:|---:|
+| Sensor Array / regular Paths (10 s), each | 24 → 0 | 4.5 s → 0 s |
+| Battery Paths (60 s) | 4 → 0 | 54.5 s → 0 s |
+| Display clock (1 s) | 125 → 0 | 0.5 s → 0 s |
+
+Run with Temurin 21: `./gradlew --offline --max-workers=1 :app:testStandaloneDebugUnitTest --tests '*UiPollingTest'`.
+Also checks repeated resume and cancellation mid-scan. This models screen-off
+via pause/stop, not hardware behavior, battery use, NAT survival or VPN reconnect time.
+
 ## Adaptive start (Android, opt-in)
 
 1. Use two existing enrollments on the **same trusted cluster**, one WireGuard and
