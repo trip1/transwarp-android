@@ -60,6 +60,14 @@ object MeshDirectory {
         val adminUntil: String? = null,
         val selfLan: Boolean = false,
         val selfExit: Boolean = false,
+        val routing: Routing? = null,
+    )
+
+    @kotlinx.serialization.Serializable
+    data class Routing(
+        @kotlinx.serialization.SerialName("mesh_routes") val mesh: List<String> = emptyList(),
+        @kotlinx.serialization.SerialName("lan_routes") val lan: List<String> = emptyList(),
+        @kotlinx.serialization.SerialName("filtered_dns") val dns: String? = null,
     )
 
     fun parse(json: String): Directory {
@@ -68,7 +76,7 @@ object MeshDirectory {
         val self = o["self"]?.jsonObject
         return Directory(
             self?.s("mesh_ip").orEmpty(),
-            self?.get("peers")?.jsonPrimitive?.booleanOrNull == true,
+            self?.get("peers") == JsonPrimitive(true),
             o["devices"]?.jsonArray.orEmpty().map {
                 val d = it.jsonObject
                 val addrs = d["addresses"]?.jsonArray?.map { a -> a.jsonPrimitive.content.substringBefore('/') }
@@ -86,6 +94,7 @@ object MeshDirectory {
             self?.s("name").orEmpty(), self?.s("profile").orEmpty(), self?.serviceGrants().orEmpty(),
             self?.get("admin_until")?.jsonPrimitive?.contentOrNull,
             self?.get("lan") == JsonPrimitive(true), self?.get("exit") == JsonPrimitive(true),
+            self?.get("routing")?.let { runCatching { Json.decodeFromString<Routing>(it.toString()) }.getOrNull() },
         )
     }
 

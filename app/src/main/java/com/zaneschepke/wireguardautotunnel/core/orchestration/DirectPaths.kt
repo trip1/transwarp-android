@@ -1,5 +1,8 @@
 package com.zaneschepke.wireguardautotunnel.core.orchestration
 
+import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.wgtunnel.backend.state.BackendStatus
 import com.wgtunnel.parser.PeerSection
 import com.zaneschepke.wireguardautotunnel.core.tunnel.TunnelProvider
@@ -31,33 +34,46 @@ class DirectPaths(
     private val scope: CoroutineScope,
     private val status: StateFlow<BackendStatus>,
     private val provider: TunnelProvider,
+    private val routing: SmartRoutes,
 ) {
     private val jobs = ConcurrentHashMap<Int, Job>()
 
-    fun start(tunnel: TunnelConfig, liveStats: Boolean) {
+    fun start(tunnel: TunnelConfig, liveStats: Boolean, plan: SmartPlan?) {
         stop(tunnel.id)
         val hub = hubOf(tunnel) ?: return
         // Nebula: directory only (Beam picker, Sensor Array); Nebula finds direct paths itself
-        jobs[tunnel.id] = scope.launch { poll(tunnel.id, hub, liveStats && !tunnel.isNebula) }
+        routing.active.value = plan?.let { tunnel.id to it }
+        jobs[tunnel.id] = scope.launch { poll(tunnel, hub, liveStats && !tunnel.isNebula, plan) }
     }
 
     fun stop(id: Int) {
         jobs.remove(id)?.cancel()
+        routing.active.update { it?.takeUnless { pair -> pair.first == id } }
         _directories.update { it - id }
         _direct.update { it - id }
     }
 
-    private suspend fun poll(id: Int, hub: String, liveStats: Boolean) {
+    private suspend fun poll(tunnel: TunnelConfig, hub: String, liveStats: Boolean, plan: SmartPlan?) {
+        val id = tunnel.id
+        val hubKey = if (plan != null && liveStats) tunnel.getConfig().peers.single().publicKey else null
         val failed = mutableMapOf<String, Pair<String, Long>>()
         var applied = emptyList<PeerSection>()
         while (scope.isActive) {
-            val dir = runCatching { withContext(Dispatchers.IO) { MeshDirectory.fetch(hub) } }
-                .onFailure { Timber.d(it, "Mesh directory") }.getOrNull()
+            val dir = runCatching {
+                if (plan == null) withContext(Dispatchers.IO) { MeshDirectory.fetch(hub) }
+                else routing.directory(tunnel).also { routing.refresh(tunnel, it, plan) }
+            }.getOrNull()
+            currentCoroutineContext().ensureActive()
+            if (plan != null && dir == null) _directories.update { it - id }
             if (dir != null) _directories.update { it + (id to dir) }
             // no live stats = no handshake check, so no direct peers (traffic stays via the hub)
-            if (dir != null && liveStats) {
+            if (liveStats && (dir != null || plan != null)) {
                 val onRelay = EndpointLadder.routes.value[id] == "HTTPS"
-                val want = MeshDirectory.directPeers(dir, onRelay, failed, System.currentTimeMillis())
+                val want = if (dir == null) emptyList() else
+                    MeshDirectory.directPeers(dir, onRelay, failed, System.currentTimeMillis()).filter { peer ->
+                        plan == null || (peer.publicKey != hubKey &&
+                            peer.allowedIPs != "$hub/32" && plan.allowsDirect(peer.allowedIPs.orEmpty().substringBefore('/')))
+                    }
                 val fresh = want - applied.toSet()
                 if (want != applied && apply(id, want)) {
                     applied = want

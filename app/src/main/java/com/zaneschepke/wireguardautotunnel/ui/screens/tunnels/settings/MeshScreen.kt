@@ -1,5 +1,10 @@
 package com.zaneschepke.wireguardautotunnel.ui.screens.tunnels.settings
 
+import com.zaneschepke.wireguardautotunnel.core.orchestration.TunnelCoordinator
+import com.zaneschepke.wireguardautotunnel.domain.model.TunnelConfig
+import com.zaneschepke.wireguardautotunnel.util.network.Mode
+import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
+import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -68,7 +73,9 @@ fun MeshScreen(viewModel: TunnelViewModel) {
     val networkUtils: NetworkUtils = koinInject()
     val profile = remember(tunnel.nebulaProfile) { tunnel.nebulaProfile.takeIf { it.isNotEmpty() }?.let(Nebula::parse) }
     val config = remember(tunnel) { if (profile == null) tunnel.getRunConfig() else null }
-    val routes = remember(tunnel) {
+    val coordinator = koinInject<TunnelCoordinator>()
+    val active = coordinator.routing.active.collectAsState().value?.takeIf { it.first == tunnel.id }?.second
+    val routes = active?.routes ?: remember(tunnel) {
         if (profile == null) config?.peers.orEmpty().flatMap { it.allowedIPs.orEmpty().split(',').map(String::trim) }
         else buildList {
             profile.network6?.let { add(it) }
@@ -94,6 +101,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
     ) {
+        SmartRoutingPanel(tunnel, coordinator, active, dir.takeIf { uiState.isRunning })
         key(tunnel, uiState.isRunning) {
             AstrometricsPanel(uiState, hub, profile?.addresses ?: config?.`interface`?.address,
                 if (profile != null) Nebula.MTU else config?.`interface`?.mtu, routes)
@@ -111,7 +119,8 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                 if (profile != null) DescriptionText(stringResource(R.string.shields_rules))
             }
             expires?.let { DescriptionText(stringResource(R.string.shields_expires, it)) }
-            if (profile == null) {
+            if (active != null) DescriptionText("VPN DNS · ${active.dns}")
+            else if (profile == null) {
                 val repository = koinInject<DnsSettingsRepository>()
                 val settings by remember(repository) { repository.flow }.collectAsState(initial = null)
                 val dns = if (settings?.isGlobalTunnelConfigDnsEnabled == true) stringResource(R.string.shields_global)
@@ -215,7 +224,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                 val onlineDevices = remember(d) { d.devices.filter { it.meshIp != d.selfIp && it.online } }
                 val targets = remember(onlineDevices) { onlineDevices.map { it.reachable }.distinct() }
                 // one sequential ping loop instead of N parallel loops piling onto the single-thread Nebula.dispatcher
-                val rtts by produceState(emptyMap<String, Double?>(), targets, profile != null) {
+                val rtts by produceState(emptyMap<String, Double?>(), targets, profile != null, active?.mode) {
                     val acc = mutableMapOf<String, Double?>()
                     while (true) {
                         for (ip in targets) {
@@ -226,7 +235,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                             else runCatching { networkUtils.pingWithStats(ip, 1) }.getOrNull()?.takeIf { it.isReachable }?.rttAvg
                             value = acc.toMap()
                         }
-                        delay(10.seconds)
+                        delay(if (active?.mode == Mode.BATTERY) 60.seconds else 10.seconds)
                     }
                 }
                 onlineDevices.forEach { dev ->
@@ -258,5 +267,64 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SmartRoutingPanel(t: TunnelConfig, coordinator: TunnelCoordinator, active: SmartPlan?, dir: MeshDirectory.Directory?) {
+    val routing = coordinator.routing
+    val saved by remember(t.id) { routing.choice(t.id) }.collectAsState(initial = null)
+    val network by routing.network.collectAsState(initial = routing.current)
+    var expanded by remember(t.id) { mutableStateOf(false) }
+    var mode by remember(t.id) { mutableStateOf<Mode?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    SurfaceRow(title = "Smart Routing · ${active?.mode?.label ?: saved?.mode?.label ?: "Original"}",
+        description = { DescriptionText(when {
+            saved?.at == 0L -> "Grants changed. Existing VPN routes retained; revert and reconnect to refresh."
+            active != null -> "${active.routes.joinToString()} · VPN DNS ${active.dns}"
+            saved != null -> "Saved for next connection. If grants expire, revert and reconnect to refresh."
+            else -> "Preview a mode or keep the original tunnel settings."
+        }) }, onClick = { expanded = !expanded; mode = saved?.mode; message = "" })
+    if (!expanded) return
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        DescriptionText("Applying restarts this VPN and uses the displayed DNS instead of app overrides. For protection during restarts, enable Android’s Block connections without VPN.")
+        (listOf(null) + Mode.entries).forEach { item ->
+            SurfaceRow(title = item?.label ?: "Original · turn off Smart Routing", selected = mode == item,
+                enabled = !busy, onClick = { mode = item; message = "" })
+        }
+        val selected = mode
+        val preview = remember(t, selected, dir, network) {
+            runCatching {
+                if (selected == null) null else {
+                    requireNotNull(dir) { "Connect and wait for the mesh directory first." }
+                    require(selected != Mode.HOME || network != null) { "Connect to the trusted network first." }
+                    routing.plan(t, Selection.from(t, selected, dir), home = selected == Mode.HOME)
+                }
+            }
+        }
+        DescriptionText(preview.fold({ plan ->
+            if (plan == null) "Restore the original configuration, including the previous Full Warp switch." else
+                "${plan.routes.joinToString()} · VPN DNS ${plan.dns}\n" + when (plan.mode) {
+                    Mode.HOME -> "Trust this network session only. Local LAN goes direct. Automatically switch to Away on network change or app restart."
+                    Mode.AWAY -> "Overlay and authorized routes only; public internet goes direct."
+                    Mode.HOTEL -> "No overlap detected. Recheck when changing networks."
+                    Mode.BATTERY -> "Split routes with slower statistics polling. Keepalives and grant checks stay on."
+                    Mode.GAMING -> "Split routes. Prefer authorized direct peers when available; WireGuard needs statistics and UDP."
+                    Mode.EMERGENCY -> "Use designated alternate exit ${plan.nebula?.exitIp}."
+                    Mode.PRIVACY -> "Full tunnel with operator-filtered DNS only. Apps with their own DNS can bypass Android DNS."
+                    Mode.FULL -> "All traffic via the authorized exit. Unsupported IPv6 is captured and dropped."
+                }
+        }, { it.message?.takeIf { text -> text.endsWith('.') && text != "Failed requirement." } ?: "Invalid routes. Refresh the enrollment." }))
+        if (message.isNotEmpty()) DescriptionText(message)
+        SurfaceRow(title = if (busy) "Applying…" else if (selected == Mode.HOME) "Trust this network and apply" else "Apply",
+            enabled = !busy && preview.isSuccess && (selected != null || saved != null), onClick = {
+                busy = true
+                scope.launch {
+                    try { message = coordinator.selectRouting(t, selected, network, preview.getOrNull()) ?: "Routing saved." }
+                    finally { busy = false }
+                }
+            })
     }
 }

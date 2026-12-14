@@ -1,5 +1,7 @@
 package com.zaneschepke.wireguardautotunnel.di
 
+import com.zaneschepke.wireguardautotunnel.core.orchestration.SmartRoutes
+import org.koin.android.ext.koin.androidContext
 import com.zaneschepke.wireguardautotunnel.core.orchestration.AppBoostrapCoordinator
 import com.zaneschepke.wireguardautotunnel.core.orchestration.AutoTunnelCoordinator
 import com.zaneschepke.wireguardautotunnel.core.orchestration.DnsSettingsCoordinator
@@ -13,6 +15,7 @@ import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
 val coordinatorModule = module {
+    single { SmartRoutes(androidContext(), get(), get()) }
     singleOf(::FileExportCoordinator)
     singleOf(::ShortcutCoordinator)
     singleOf(::TunnelBackendCoordinator)
@@ -34,6 +37,7 @@ val coordinatorModule = module {
             get(),
             get(),
             get(named(Scope.APPLICATION)),
+            get(),
         )
     }
     singleOf(::AppBoostrapCoordinator)

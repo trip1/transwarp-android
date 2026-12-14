@@ -1,5 +1,12 @@
 package com.zaneschepke.wireguardautotunnel.core.orchestration
 
+import com.zaneschepke.wireguardautotunnel.util.network.Mode
+import com.zaneschepke.wireguardautotunnel.util.network.Selection
+import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.onEach
 import com.dokar.sonner.ToastType
 import com.wgtunnel.backend.Tunnel
 import com.wgtunnel.backend.model.BackendMode
@@ -86,6 +93,7 @@ class TunnelCoordinator(
     private val appStateRepository: AppStateRepository,
     networkMonitor: NetworkMonitor,
     scope: CoroutineScope,
+    val routing: SmartRoutes,
 ) {
 
     // Invoked synchronously inside the user action's lock, so an auto tunnel action queued behind
@@ -156,7 +164,8 @@ class TunnelCoordinator(
                                 st?.let { runCatching { Nebula.activeConfig(it, ip, System.currentTimeMillis() / 1000) }.getOrNull() }
                             else null
                         )
-                        delay(if (mon?.tunnelStatisticsEnabled == true) pollSec.seconds else 3.seconds)
+                        delay(if (routing.active.value?.second?.mode == Mode.BATTERY) pollSec.coerceAtLeast(15).seconds
+                            else if (mon?.tunnelStatisticsEnabled == true) pollSec.seconds else 3.seconds)
                     }
                 }.flowOn(Dispatchers.IO)
             }
@@ -175,12 +184,13 @@ class TunnelCoordinator(
     private fun activeIds(): Set<Int> =
         tunnelProvider.backendStatus.value.activeTunnels.keys + listOfNotNull(NebulaVpnService.active.value?.first)
 
+    private val tunnelMutex = Mutex()
     private val ladder =
         EndpointLadder(scope, backendStatus) {
             networkMonitor.connectivityStateFlow.value?.activeNetwork?.network
         }
 
-    private val directPaths = DirectPaths(scope, backendStatus, tunnelProvider)
+    private val directPaths = DirectPaths(scope, backendStatus, tunnelProvider, routing)
 
     /**
      * Nebula auto-renew (Phase 34): the running Nebula tunnel calls the hub's renew route on start and every 6 h (half
@@ -221,11 +231,14 @@ class TunnelCoordinator(
             // like a QR renew: a newly granted exit turns Full Warp on, a dropped one off
             isExitNode = if (fresh.hasExit != old.hasExit) fresh.hasExit else t.isExitNode,
         )
+        if (tunnelRepository.getById(t.id) != t) return expiresMs
         tunnelRepository.save(updated)
         Timber.i("Nebula ${t.name} profile renewed, expires $expires")
         if (NebulaVpnService.active.value?.first != t.id) return expiresMs
-        if (updated.nebulaRunProfile().sameVpn(t.nebulaRunProfile())) {
-            val yaml = updated.nebulaYaml()
+        val active = routing.active.value?.takeIf { it.first == t.id }?.second?.nebula ?: t.nebulaRunProfile()
+        val next = checkedPlan(updated, routing.choice(t.id).first())?.nebula ?: updated.nebulaRunProfile()
+        if (next.sameVpn(active)) {
+            val yaml = updated.nebulaYaml(next)
             val reloaded = withContext(Nebula.dispatcher) { runCatching { Nebmobile.reload(yaml) } }
             if (reloaded.isSuccess) return expiresMs.also { Timber.i("Nebula ${t.name} reloaded in place") }
             Timber.i(reloaded.exceptionOrNull(), "Nebula reload refused, restarting")
@@ -240,6 +253,30 @@ class TunnelCoordinator(
 
     init {
         nebulaRenewLoop(scope)
+        scope.launch {
+            // Revoke trust immediately, coalesce flaps before restarting. Never promote back to Home automatically.
+            routing.network.onEach { net -> if (routing.trusted?.second != net) routing.trusted = null }
+                .collectLatest { net ->
+                    if (net == null) return@collectLatest
+                    delay(750)
+                    tunnelMutex.withLock {
+                        val (id, plan) = routing.active.value ?: return@withLock
+                        if (id !in activeIds() || plan.mode !in listOf(Mode.HOME, Mode.HOTEL)) return@withLock
+                        val t = tunnelRepository.getById(id) ?: return@withLock
+                        try {
+                            val next = checkedPlan(t, routing.choice(id).first()) ?: return@withLock
+                            if (next.mode != plan.mode) withContext(NonCancellable) {
+                                stopTunnelInternal(id, TunnelActionSource.USER)
+                                startTunnelInternal(t, TunnelActionSource.USER)
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) {
+                            // Keep existing VPN destinations pinned rather than exposing them to a visited LAN.
+                            _errors.emit(TunnelErrorEvent.InternalFailure(id, routingMessage(e)))
+                        }
+                    }
+                }
+        }
         // new network: whatever blocked UDP may be gone, so fallen-back tunnels climb back to entry 0
         scope.launch {
             networkMonitor.connectivityStateFlow
@@ -289,7 +326,7 @@ class TunnelCoordinator(
                         tunnelProvider
                             .updateTunnel(
                                 config.toBackendTunnel(
-                                    payload.monitoring,
+                                    payload.monitoring.forMode(routing.active.value?.second?.mode),
                                     payload.general.tunnelScriptingEnabled,
                                     payload.general,
                                 )
@@ -335,7 +372,6 @@ class TunnelCoordinator(
     }
 
     private var lastActiveTunnels: List<Int> = emptyList()
-    private val tunnelMutex = Mutex()
     private val _errors = MutableSharedFlow<TunnelErrorEvent>()
     val errors = _errors.asSharedFlow()
 
@@ -360,11 +396,9 @@ class TunnelCoordinator(
     // enforce single tunnel, for now. We do not clear the last active here as start success
     // replaces it
     private suspend fun startExclusive(config: TunnelConfig, source: TunnelActionSource) {
-        if (activeIds().isNotEmpty()) {
-            stopActiveTunnelsInternal(source, persistLastActive = false)
+        startTunnelInternal(config, source) {
+            if (activeIds().isNotEmpty()) stopActiveTunnelsInternal(source, persistLastActive = false)
         }
-
-        startTunnelInternal(config, source)
     }
 
     suspend fun stopTunnel(id: Int, source: TunnelActionSource = TunnelActionSource.USER) =
@@ -403,18 +437,80 @@ class TunnelCoordinator(
 
     private suspend fun restartOnLadder(id: Int, step: Int, source: TunnelActionSource) =
         tunnelMutex.withLock {
-            if (!backendStatus.value.activeTunnels.containsKey(id)) return@withLock
+            if (id !in activeIds()) return@withLock
             val config = tunnelRepository.getById(id) ?: return@withLock
-            stopTunnelInternal(id, source)
-            startTunnelInternal(config, source, step)
+            startTunnelInternal(config, source, step) { stopTunnelInternal(id, source) }
         }
+
+    private fun routingMessage(e: Exception) = if (e is IllegalArgumentException && e.message?.endsWith('.') == true)
+        e.message!! else "Cannot verify routing. Check this VPN, refresh the directory or revert in Mesh."
+
+    suspend fun selectRouting(t: TunnelConfig, mode: Mode?, network: android.net.Network?, preview: SmartPlan?): String? =
+        tunnelMutex.withLock {
+            try {
+                require(tunnelRepository.getById(t.id) == t) { "Enrollment changed. Reopen Mesh." }
+                val running = t.id in activeIds()
+                val old = routing.choice(t.id).first()
+                val oldTrust = routing.trusted
+                val next = mode?.let {
+                    require(running) { "Connect this tunnel first to verify its grants." }
+                    val fresh = Selection.from(t, it, routing.directory(t))
+                    require(network == routing.current && (mode != Mode.HOME || network != null)) { "Network changed. Check again." }
+                    require(checkedPlan(t, fresh, mode == Mode.HOME) == preview) { "Routes changed. Review the new preview before applying." }
+                    fresh
+                }
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    routing.save(t.id, next)
+                    if (running || routing.trusted?.first == t.id) {
+                        routing.trusted = if (mode == Mode.HOME && network != null) t.id to network else null
+                    }
+                    if (running) {
+                        markUserOverride()
+                        try {
+                            stopTunnelInternal(t.id, TunnelActionSource.USER)
+                            check(startTunnelInternal(t, TunnelActionSource.USER))
+                        } catch (e: Exception) {
+                            routing.save(t.id, old)
+                            routing.trusted = oldTrust?.takeIf { it.second == routing.current }
+                            if (!startTunnelInternal(t, TunnelActionSource.USER)) return@withContext "Restore failed. Check VPN settings and reconnect."
+                            return@withContext "Change failed. Previous routing restored."
+                        }
+                    }
+                    null
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { routingMessage(e) }
+        }
+
+    private fun MonitoringSettings.forMode(mode: Mode?) = if (mode == Mode.BATTERY)
+        copy(tunnelStatisticsPollInterval = tunnelStatisticsPollInterval.coerceAtLeast(15)) else this
+
+    private suspend fun checkedPlan(t: TunnelConfig, selection: Selection?, home: Boolean = routing.trusted == (t.id to routing.current)): SmartPlan? {
+        if (selection == null) return null
+        val settings = getSnapshot().general
+        require(settings.tunnelMode == TunnelMode.VPN && !settings.isGlobalSplitTunnelEnabled) {
+            "Select VPN mode and disable global app splitting before using Smart Routing."
+        }
+        return routing.plan(t, selection, home)
+    }
 
     private suspend fun startTunnelInternal(
         tunnelConfig: TunnelConfig,
         source: TunnelActionSource,
         ladderStep: Int = 0,
-    ) {
-        if (tunnelConfig.isNebula) return startNebula(tunnelConfig, source)
+        beforeStart: suspend () -> Unit = {},
+    ): Boolean {
+        val plan = try {
+            checkedPlan(tunnelConfig, routing.choice(tunnelConfig.id).first())
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            _errors.emit(TunnelErrorEvent.InternalFailure(tunnelConfig.id, routingMessage(e)))
+            return false
+        }
+        // Validate consent, grants, and visited routes before tearing down a working VPN.
+        beforeStart()
+        if (tunnelConfig.isNebula) return startNebula(tunnelConfig, source, plan)
         // one VPN at a time
         NebulaVpnService.active.value?.let { stopTunnelInternal(it.first, source) }
 
@@ -422,7 +518,7 @@ class TunnelCoordinator(
         val settings = snapshot.general
         val dnsSettings = snapshot.dns
         val proxySettings = snapshot.proxy
-        val monitoringSettings = snapshot.monitoring
+        val monitoringSettings = snapshot.monitoring.forMode(plan?.mode)
         val lockdownSettings = snapshot.lockdown
 
         // cloaking device: pin the wss:// relay rung, whatever step was asked for
@@ -446,12 +542,13 @@ class TunnelCoordinator(
                 null
             }
 
-        val runConfig =
+        val reconciled =
             if (policy.hasAnyOverrides) {
                 ConfigReconciler.reconcileConfig(config, globalConfig, policy)
             } else config
 
-        val tunnelDnsConfig = dnsSettings.toTunnelDnsConfigOrNull(runConfig)
+        val runConfig = plan?.wireGuard(reconciled) ?: reconciled
+        val tunnelDnsConfig = if (plan == null) dnsSettings.toTunnelDnsConfigOrNull(runConfig) else null
         val outerConfig = resolveOuterConfig(tunnelConfig, globalConfig, policy)
 
         val backendMode =
@@ -461,7 +558,7 @@ class TunnelCoordinator(
                     if (!serviceManager.hasVpnPermission()) {
                         ladder.stop(tunnelConfig.id)
                         _errors.emit(TunnelErrorEvent.VpnPermissionDenied(tunnelConfig.id))
-                        return
+                        return false
                     }
 
                     BackendMode.Vpn(runConfig)
@@ -482,7 +579,7 @@ class TunnelCoordinator(
                 }
             }
 
-        tunnelProvider
+        return tunnelProvider
             .startTunnel(
                 tunnel =
                     tunnelConfig.toBackendTunnel(
@@ -507,20 +604,20 @@ class TunnelCoordinator(
                         restartOnLadder(tunnelConfig.id, it, source)
                     }
                 }
-                directPaths.start(tunnelConfig, monitoringSettings.tunnelStatisticsEnabled)
+                directPaths.start(tunnelConfig, monitoringSettings.tunnelStatisticsEnabled, plan)
             }
             .onFailure {
                 ladder.stop(tunnelConfig.id)
                 Timber.e(it)
                 _errors.emit(TunnelErrorEvent.from(it, tunnelConfig.id))
-            }
+            }.isSuccess
     }
 
     // ponytail: Nebula ignores the tunnel mode (always VpnService), lockdown, the ladder and live stats
-    private suspend fun startNebula(tunnelConfig: TunnelConfig, source: TunnelActionSource) {
+    private suspend fun startNebula(tunnelConfig: TunnelConfig, source: TunnelActionSource, plan: SmartPlan?): Boolean {
         if (!serviceManager.hasVpnPermission()) {
             _errors.emit(TunnelErrorEvent.VpnPermissionDenied(tunnelConfig.id))
-            return
+            return false
         }
         // one VPN at a time
         if (tunnelProvider.backendStatus.value.activeTunnels.isNotEmpty()) {
@@ -529,20 +626,21 @@ class TunnelCoordinator(
         // split tunneling: the same per-app lists as WireGuard (the tunnel's own, or the global tunnel's when enabled)
         val splitSource = if (getSnapshot().general.isGlobalSplitTunnelEnabled) tunnelRepository.globalTunnelFlow.firstOrNull() ?: tunnelConfig else tunnelConfig
         val iface = runCatching { splitSource.getConfig().`interface` }.getOrNull()
-        runCatching { tunnelConfig.nebulaYaml() }
+        val profile = plan?.nebula ?: tunnelConfig.nebulaRunProfile()
+        return runCatching { tunnelConfig.nebulaYaml(profile) }
             .mapCatching {
-                serviceManager.startNebula(tunnelConfig.id, tunnelConfig.name, Nebula.encode(tunnelConfig.nebulaRunProfile()), it,
+                serviceManager.startNebula(tunnelConfig.id, tunnelConfig.name, Nebula.encode(profile), it,
                     iface?.allIncludedApps.orEmpty(), iface?.allExcludedApps.orEmpty()).getOrThrow()
             }
             .onSuccess {
                 _actions.emit(TunnelActionEvent.Started(tunnelId = tunnelConfig.id, source = source))
                 replaceLastActiveTunnelIds(setOf(tunnelConfig.id))
-                directPaths.start(tunnelConfig, liveStats = false)
+                directPaths.start(tunnelConfig, liveStats = false, plan = plan)
             }
             .onFailure {
                 Timber.e(it, "Nebula start failed")
                 _errors.emit(TunnelErrorEvent.InternalFailure(tunnelConfig.id, it.message ?: "Nebula start failed"))
-            }
+            }.isSuccess
     }
 
     private suspend fun resolveOuterConfig(
@@ -583,7 +681,11 @@ class TunnelCoordinator(
     }
 
     /** Persists Full Warp and restarts the tunnel if it's running so the new routes apply. */
-    suspend fun setExitNode(tunnel: TunnelConfig, to: Boolean) = saveAndRestart(tunnel.copy(isExitNode = to))
+    suspend fun setExitNode(tunnel: TunnelConfig, to: Boolean) {
+        if (routing.choice(tunnel.id).first() != null) {
+            _errors.emit(TunnelErrorEvent.InternalFailure(tunnel.id, "Use Mesh → Smart Routing to change routes or revert first."))
+        } else saveAndRestart(tunnel.copy(isExitNode = to))
+    }
 
     /** Cloaking device on/off: restarts a running tunnel on the relay rung (or back on entry 0). */
     suspend fun setCloaked(tunnel: TunnelConfig, to: Boolean) = saveAndRestart(tunnel.copy(isCloaked = to))
@@ -603,8 +705,11 @@ class TunnelCoordinator(
     suspend fun restartActiveTunnels() = tunnelMutex.withLock {
         val configs = activeIds().mapNotNull { tunnelRepository.getById(it) }
         if (configs.isEmpty()) return@withLock
-        stopActiveTunnelsInternal(TunnelActionSource.USER, persistLastActive = true)
-        configs.forEach { startTunnelInternal(it, TunnelActionSource.USER) }
+        configs.forEachIndexed { index, config ->
+            startTunnelInternal(config, TunnelActionSource.USER) {
+                if (index == 0) stopActiveTunnelsInternal(TunnelActionSource.USER, persistLastActive = true)
+            }
+        }
     }
 
     /**

@@ -43,9 +43,9 @@ data class TunnelConfig(
     fun nebulaRunProfile(): Nebula.Profile = Nebula.parse(nebulaProfile).forRun(isExitNode)
 
     /** Nebula config for the run profile and role; the X25519 private key lives in [quickConfig]. */
-    fun nebulaYaml(): String =
+    fun nebulaYaml(profile: Nebula.Profile = nebulaRunProfile()): String =
         Nebula.yaml(
-            nebulaRunProfile(),
+            profile,
             Nebula.privateKeyPem(java.util.Base64.getDecoder().decode(getConfig().`interface`.privateKey)),
         )
 
