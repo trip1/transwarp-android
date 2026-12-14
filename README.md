@@ -40,6 +40,19 @@ Open **Mesh → Cargo Bay → Browse roots** on the enrolled Android VPN. The hu
 - **Copy 15 min link** and **Paste member link and download** work only for eligible members on the same hub. Links are read-only and expire on hub restart or content change. Clipboard send and copy are manual, plain text only (64 KiB), shared with all Cargo members for five minutes. Expiration on the hub does not clear the Android clipboard.
 - **Beam** sends directly to an online peer running a receiver. Keep Cargo open during this foreground transfer (512 MiB max); it does not use the resumable NAS queue.
 
+## Astrometrics
+
+Mesh → Run Diagnostics uses five gateway probes. RTT range is slowest minus fastest;
+jitter averages absolute differences between successive replies. Both require two replies.
+Nebula reports missed ICMP echoes; WireGuard reports HTTP probe failures, **not** packet loss.
+The last 12 runs stay in memory until disconnect or leaving the screen. Peer paths use
+fresh status, not peer order. Configured routes are not proof of traffic.
+
+While Mesh is foregrounded, the last 12 recovery events show observed backend downtime
+(including manual stops) or time from an underlay change/loss to a receive-counter increase
+on the new network. This includes idle time and stats refresh delay, not handshake duration.
+Missing observations aren't estimated. No extra polling, routing changes or MTU changes (1300).
+
 ## Building
 
 The app consumes published [core](https://github.com/wgtunnel/core) artifacts from Maven Central by default (`libs.bundles.wgtunnel.core`). That is enough for most app-only work.

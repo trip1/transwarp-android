@@ -104,8 +104,8 @@ fun MeshScreen(viewModel: TunnelViewModel) {
     ) {
         SmartRoutingPanel(tunnel, coordinator, active, dir.takeIf { uiState.isRunning })
         key(tunnel, uiState.isRunning) { CargoPanel(tunnel, coordinator, uiState.isRunning) }
-        key(tunnel, uiState.isRunning) {
-            AstrometricsPanel(uiState, hub, profile?.addresses ?: config?.`interface`?.address,
+        key(tunnel) {
+            AstrometricsPanel(uiState, coordinator.routing, hub, profile?.addresses ?: config?.`interface`?.address,
                 if (profile != null) Nebula.MTU else config?.`interface`?.mtu, routes)
         }
         if (dir == null) DescriptionText(stringResource(R.string.mesh_waiting), Modifier.padding(horizontal = 16.dp))

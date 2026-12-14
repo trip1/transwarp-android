@@ -8,11 +8,48 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AstrometricsTest {
+    @Test fun pathNeedsFreshEvidence() {
+        val peer = "192.0.2.1:443"
+        assertEquals("unknown", Astrometrics.path(false, peer, false, "HTTPS"))
+        assertEquals("unknown", Astrometrics.path(true, null, true, null))
+        assertEquals("relay · UDP", Astrometrics.path(true, "relay 192.0.2.1", true, null))
+        assertEquals("direct · UDP", Astrometrics.path(true, peer, false, null))
+        assertEquals("unknown", Astrometrics.path(true, "(none)", false, null))
+        assertEquals("unknown", Astrometrics.path(true, "relay ", true, null))
+        assertEquals("unknown", Astrometrics.path(true, "[::1]:443", false, null))
+        assertEquals("relay · WebSocket", Astrometrics.path(true, "127.0.0.1:12345", false, "HTTPS"))
+        assertEquals("unknown", Astrometrics.path(true, "127.0.0.1:12345", false, null))
+    }
+
+    @Test fun recoveryRequiresObservedTransitionsAndNewTraffic() {
+        val tracker = Astrometrics.Recovery()
+        fun tick(ms: Long, net: String?, rx: Long?, running: Boolean = true) =
+            tracker.observe(ms, running, net, if (rx == null) emptyMap() else mapOf("peer" to rx))
+        assertEquals(null, tick(100, "wifi", 10))
+        assertEquals(null, tick(200, "wifi", 20))
+        assertEquals(null, tick(300, null, 20))
+        assertEquals(null, tick(400, null, 30))
+        assertEquals(null, tick(500, "cell", 40))
+        assertEquals(null, tick(600, "cell", 40))
+        assertEquals(null, tick(700, "cell", 1))
+        assertEquals("Network change → RX: 500 ms", tick(800, "cell", 2))
+        assertEquals(null, tick(900, "cell", 3))
+        assertEquals(null, tick(1000, "cell", null, false))
+        assertEquals(null, tick(1200, "cell", null, false))
+        assertEquals("Tunnel down → running: 400 ms", tick(1400, "cell", null))
+        assertEquals(null, tick(1500, "wifi", null))
+        assertEquals(null, tick(1600, "wifi", 50))
+        assertEquals("Network change → RX: 200 ms", tick(1700, "wifi", 60))
+    }
+
     @Test fun burst() {
         val replies = listOf(10.0, null, 30.0, 20.0, 20.0)
         val icmp = Burst(true, replies)
         assertEquals(20, icmp.loss)
         assertEquals(10.0, icmp.jitter)
+        assertEquals(20.0, icmp.spread)
+        assertEquals(null, Burst(true, listOf(1.0, null)).spread)
+        assertEquals(null, Burst(false, emptyList()).failurePercent)
         assertEquals(76, icmp.score)
         assertEquals(null, Burst(false, replies).loss)
         assertEquals(null, Burst(true, listOf(1.0, null, null, null, null)).score)
@@ -35,6 +72,7 @@ class AstrometricsTest {
         assertEquals(listOf("diagnostics?check=1") + List(5) { "diagnostics" } +
             listOf("diagnostics?pad=1", "directory", "bridge"), paths)
         assertEquals(1, result.burst.failures)
+        assertEquals(20, result.burst.failurePercent)
         assertEquals(null, result.burst.loss)
         assertEquals(true, result.padded)
         assertEquals(false, result.exit)

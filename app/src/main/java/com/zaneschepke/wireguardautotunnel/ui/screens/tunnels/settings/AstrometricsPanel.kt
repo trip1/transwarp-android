@@ -3,6 +3,7 @@ package com.zaneschepke.wireguardautotunnel.ui.screens.tunnels.settings
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities.TRANSPORT_VPN
+import android.os.SystemClock
 import android.util.Patterns
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
@@ -18,6 +19,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import chat.warpsignal.nebmobile.Nebmobile
 import com.zaneschepke.wireguardautotunnel.core.orchestration.DirectPaths
 import com.zaneschepke.wireguardautotunnel.core.orchestration.EndpointLadder
+import com.zaneschepke.wireguardautotunnel.core.orchestration.SmartRoutes
 import com.zaneschepke.wireguardautotunnel.service.NebulaVpnService
 import com.zaneschepke.wireguardautotunnel.ui.common.button.SurfaceRow
 import com.zaneschepke.wireguardautotunnel.ui.common.label.GroupLabel
@@ -62,14 +64,9 @@ private fun devices(state: TunnelUiState, previous: Sample?, labels: MutableMap<
         val id = MeshBridge.id(peer.publicKey)
         labels[id] = dev?.name ?: if (tunnel.isNebula) peer.publicKey else MeshEnroll.peerName(
             headers, peer.publicKey) ?: "Peer ${points.size + 1}"
-        val path = when {
-            now - state.lastStatsAtMs !in 0L..20_000L -> "unknown"
-            tunnel.isNebula -> MeshDirectory.pathOf(peer.endpoint?.ifBlank { null }, false, emptyMap()).first.name.lowercase()
-            peer.publicKey in direct -> "direct"
-            route == "HTTPS" && peer == peers.firstOrNull() -> "relay"
-            peer.endpoint.isNullOrBlank() -> "unknown"
-            else -> "direct"
-        }
+        val fresh = now - state.lastStatsAtMs in 0L..20_000L
+        val path = Astrometrics.path(fresh && (tunnel.isNebula || (peer.lastHandshakeSeconds ?: 0) > 0),
+            peer.endpoint, tunnel.isNebula, route)
         val counters = peer.rxBytes?.let { rx -> peer.txBytes?.let { Counters(state.lastStatsAtMs, rx, it) } }
             ?.takeIf { now - it.time in 0L..20_000L }
         points[id] = DevicePoint(path, counters, counters?.rates(previous?.devices?.get(id)?.counters, now))
@@ -80,13 +77,34 @@ private fun devices(state: TunnelUiState, previous: Sample?, labels: MutableMap<
         if (!d.online || d.meshIp == dir?.selfIp || d.publicKey.isBlank()) continue
         val id = MeshBridge.id(d.publicKey)
         labels[id] = d.name
-        points.putIfAbsent(id, DevicePoint(if (d.publicKey in direct) "direct" else "via hub", null, null))
+        points.putIfAbsent(id, DevicePoint(if (d.publicKey in direct) "direct configured" else "unknown", null, null))
     }
     return points
 }
 
 @Composable
-internal fun AstrometricsPanel(state: TunnelUiState, hub: String, address: String?, mtu: Int?, routes: List<String>) {
+internal fun AstrometricsPanel(state: TunnelUiState, routing: SmartRoutes, hub: String, address: String?,
+    mtu: Int?, routes: List<String>) {
+    val events = remember { mutableStateListOf<String>() }
+    key(state.isRunning) { Checks(state, hub, address, mtu, routes) }
+    if (LocalLifecycleOwner.current.lifecycle.currentStateAsState().value != Lifecycle.State.RESUMED) return
+    val recovery = remember { Astrometrics.Recovery() }
+    val network by routing.network.collectAsState(routing.current)
+    LaunchedEffect(state.isRunning, network, state.lastStatsAtMs) {
+        val rx = if (recovery.awaitingRx && System.currentTimeMillis() - state.lastStatsAtMs in 0L..20_000L)
+            state.activeConfig?.peers.orEmpty().associate { it.publicKey to (it.rxBytes ?: -1L) }
+        else emptyMap()
+        recovery.observe(SystemClock.elapsedRealtime(), state.isRunning, network, rx)?.let {
+            events.add(it)
+            if (events.size > 12) events.removeAt(0)
+        }
+    }
+    if (events.isNotEmpty()) DescriptionText("Observed recovery (includes idle time)\n" + events.joinToString("\n"),
+        Modifier.padding(horizontal = 16.dp))
+}
+
+@Composable
+private fun Checks(state: TunnelUiState, hub: String, address: String?, mtu: Int?, routes: List<String>) {
     val tunnel = state.tunnel ?: return
     val latest by rememberUpdatedState(state)
     val cm = LocalContext.current.getSystemService(ConnectivityManager::class.java)
@@ -148,9 +166,9 @@ internal fun AstrometricsPanel(state: TunnelUiState, hub: String, address: Strin
             DescriptionText("Oldest → newest · last ${history.size} runs · — unavailable")
             Trend("Gateway RTT (ms)", history.map { it.burst.mean })
             Trend("Jitter (ms)", history.map { it.burst.jitter })
-            Trend(if (tunnel.isNebula) "Packet loss (%)" else "HTTP failures", history.map {
-                if (tunnel.isNebula) it.burst.loss else it.burst.failures.takeIf { _ -> it.burst.attempts.isNotEmpty() }
-            })
+            Trend("RTT range (ms)", history.map { it.burst.spread })
+            Trend(if (tunnel.isNebula) "ICMP probe loss (%)" else "HTTP probe failures (%)",
+                history.map { it.burst.failurePercent })
             if (labels.isEmpty()) DescriptionText("No peer samples. Enable live statistics and retry.")
             for ((id, name) in labels) {
                 val rows = history.map { it.devices[id] }
@@ -180,7 +198,7 @@ private fun Astrometrics.Report.summary(overlap: Boolean, full: Boolean) = build
         null -> "Gateway HTTP unreachable. Check the tunnel and hub service."
         else -> "Gateway HTTP $status. Check hub health."
     })
-    val method = if (burst.icmp) "ICMP · ${burst.loss}% packet loss" else "HTTP · packet loss unavailable"
+    val method = if (burst.icmp) "ICMP · ${burst.loss}% probe loss" else "HTTP · packet loss unavailable"
     val count = if (burst.attempts.isEmpty()) "unsupported" else "${burst.replies.size}/${burst.attempts.size} replies"
     add("$method · $count · quality ${burst.score?.let { "$it/100" } ?: "N/A"} (heuristic)")
     if (burst.icmp && burst.replies.isEmpty()) add("No echo replies. Check the gateway and ICMP rules.")

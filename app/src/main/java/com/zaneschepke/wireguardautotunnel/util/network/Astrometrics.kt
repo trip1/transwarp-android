@@ -9,10 +9,63 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 
 object Astrometrics {
+    fun path(fresh: Boolean, endpoint: String?, nebula: Boolean, route: String?): String {
+        if (!fresh || endpoint.isNullOrBlank()) return "unknown"
+        if (nebula && endpoint.startsWith("relay "))
+            return if (endpoint.removePrefix("relay ").isBlank()) "unknown" else "relay · UDP"
+        val address = runCatching { java.net.URI("udp://$endpoint") }.getOrNull() ?: return "unknown"
+        val host = address.host ?: return "unknown"
+        return when {
+            address.port !in 1..65535 -> "unknown"
+            host == "127.0.0.1" && !nebula && route == "HTTPS" -> "relay · WebSocket"
+            host.startsWith("127.") || host in listOf("[::1]", "localhost", "0.0.0.0", "[::]") -> "unknown"
+            else -> "direct · UDP"
+        }
+    }
+
+    class Recovery {
+        private var running = false
+        private var network: Any? = null
+        private var down: Long? = null
+        private var changed: Long? = null
+        private var previous = emptyMap<String, Long>()
+
+        val awaitingRx get() = changed != null
+
+        fun observe(now: Long, up: Boolean, net: Any?, rx: Map<String, Long>): String? {
+            if (running && !up) down = now
+            if (running && up && net != network) {
+                if (network != null) changed = now
+                previous = emptyMap()
+            }
+            running = up
+            network = net
+            if (!up) {
+                changed = null
+                previous = emptyMap()
+                return null
+            }
+            down?.let {
+                down = null
+                return "Tunnel down → running: ${now - it} ms"
+            }
+            val start = changed ?: return null
+            if (net == null) return null
+            if (rx.any { (id, bytes) -> previous[id]?.let { it >= 0 && bytes > it } == true }) {
+                changed = null
+                previous = emptyMap()
+                return "Network change → RX: ${now - start} ms"
+            }
+            previous = rx
+            return null
+        }
+    }
+
     data class Burst(val icmp: Boolean, val attempts: List<Double?>) {
         val replies = attempts.filterNotNull()
         val failures = attempts.size - replies.size
-        private val failurePercent = if (attempts.isEmpty()) null else 100 * failures / attempts.size
+        val spread = if (replies.size < 2) null else replies.max() - replies.min()
+        val failurePercent = if (attempts.isEmpty()) null else 100 * failures / attempts.size
         val loss = failurePercent.takeIf { icmp }
         val mean = replies.average().takeIf { it.isFinite() }
         val jitter = replies.zipWithNext { a, b -> abs(a - b) }.average().takeIf { it.isFinite() }
