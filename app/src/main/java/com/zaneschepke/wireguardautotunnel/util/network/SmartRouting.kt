@@ -156,14 +156,17 @@ internal fun MeshDirectory.Directory.siteWarnings(t: TunnelConfig, visited: List
 data class Selection(
     val mode: Mode, val identity: String, val at: Long, val name: String, val ip: String,
     val lan: Boolean, val exit: Boolean, val routing: MeshDirectory.Routing?, val failover: Boolean = false,
+    val nodePins: List<String> = emptyList(),
 ) {
     fun plan(t: TunnelConfig, trusted: Boolean, visited: List<String>, now: Long = System.currentTimeMillis(),
         sites: List<MeshDirectory.Site> = emptyList(), approval: MeshDirectory.Directory? = null): SmartPlan {
         require(at > 0 && now - at in 0..600_000 && identity == identityOf(t)) {
             "Routing grant expired or enrollment changed. Revert in Mesh and reconnect to refresh."
         }
+        val hints = if (mode == Mode.AWAY && !failover && sites.isEmpty() && nodePins.isNotEmpty())
+            routing?.copy(mesh = routing.mesh + nodePins) else routing
         val base = t.smartPlan(mode, MeshDirectory.Directory(ip, false, emptyList(), selfName = name, selfLan = lan,
-            selfExit = exit, routing = routing), trusted, visited, failover)
+            selfExit = exit, routing = hints), trusted, visited, failover)
         if (sites.isEmpty()) return base
         require(mode == Mode.AWAY && !failover && !t.isNebula) { "Use WireGuard Away with failover off for sites." }
         require(approval != null && lan && approval.grants.isEmpty() && !routing?.mesh.isNullOrEmpty() &&
@@ -185,7 +188,20 @@ data class Selection(
             return MeshBridge.id("${t.id}|$authority|${DirectPaths.hubOf(t)}|${c.`interface`.privateKey}")
         }
 
-        fun from(t: TunnelConfig, mode: Mode, d: MeshDirectory.Directory, now: Long = System.currentTimeMillis()) =
-            Selection(mode, identityOf(t), now, d.selfName, d.selfIp, d.selfLan, d.selfExit, d.routing)
+        fun from(t: TunnelConfig, mode: Mode, d: MeshDirectory.Directory, now: Long = System.currentTimeMillis()): Selection {
+            // gofire lists only hub-carried routes in routing.mesh. Preserve an existing node /32
+            // only when the directory confirms that exact node and key. Never use it for failover.
+            val pins = if (!t.isNebula && mode == Mode.AWAY && d.ordinary() && !d.routing?.mesh.isNullOrEmpty()) {
+                val c = t.getConfig()
+                val nodes = d.devices.drop(1).groupBy { it.meshIp + "/32" }
+                c.peers.mapNotNull { peer ->
+                    val pin = peer.allowedIPs?.trim() ?: return@mapNotNull null
+                    val node = nodes[pin]?.singleOrNull()
+                    pin.takeIf { node?.kind == "node" && node.publicKey == peer.publicKey &&
+                        MeshEnroll.peerName(c.headerComments, peer.publicKey) == node.name }
+                }
+            } else emptyList()
+            return Selection(mode, identityOf(t), now, d.selfName, d.selfIp, d.selfLan, d.selfExit, d.routing, nodePins = pins)
+        }
     }
 }

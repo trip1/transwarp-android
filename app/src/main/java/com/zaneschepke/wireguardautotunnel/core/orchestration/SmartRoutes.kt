@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.zaneschepke.wireguardautotunnel.data.DataStoreManager
 import com.zaneschepke.wireguardautotunnel.domain.model.TunnelConfig
+import com.zaneschepke.wireguardautotunnel.util.network.Adaptive
 import com.zaneschepke.wireguardautotunnel.util.network.Beam
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
@@ -30,12 +31,24 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
     private fun key(id: Int) = stringPreferencesKey("smartRouting.$id")
     fun choice(id: Int) = prefs.data.map { it[key(id)]?.let { value -> Json.decodeFromString<Selection>(value) } }.distinctUntilChanged()
     suspend fun save(id: Int, value: Selection?) = prefs.edit {
+        adaptive?.invalidate(id)
         if (value == null) it.remove(key(id)) else it[key(id)] = Json.encodeToString(value)
     }
 
     // One VPN. Trust is a user confirmation for this Android Network instance only, never a name or subnet.
     val network = monitor.connectivityStateFlow.map { it?.activeNetwork?.network }.distinctUntilChanged()
     val current get() = monitor.connectivityStateFlow.value?.activeNetwork?.network
+    @Volatile private var epoch: Pair<android.net.Network, Adaptive>? = null
+    internal val adaptive get() = epoch?.takeIf { it.first == current }?.second
+    internal fun underlayChanged(net: android.net.Network?) {
+        epoch?.second?.clear()
+        epoch = net?.let { it to Adaptive() }
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun disconnected() = current != null && current == cm.activeNetwork &&
+        cm.allNetworks.all { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false }
+
     @Volatile var trusted: Pair<Int, android.net.Network>? = null
     @Volatile internal var cargoSession: Pair<Int, String>? = null
     val gatewayStatus = MutableStateFlow("")
@@ -107,6 +120,7 @@ class SmartRoutes(private val context: Context, store: DataStoreManager, private
         val fresh = dir?.let { Selection.from(t, old.mode, it).copy(failover = old.failover) } ?: old
         val changed = dir == null || old.failover && old.at == 0L || fresh.copy(at = old.at) != old ||
             run.sites.isNotEmpty() && runCatching { plan(t, old, sites = run.sites, approval = dir) != run }.getOrDefault(true)
+        if (dir?.ordinary() != true || changed) adaptive?.invalidate(t.id)
         if (active.value?.second === run && (changed || fresh.at - old.at >= 120_000)) {
             // Invalidate rather than silently accepting a changed grant (especially filtered DNS).
             val next = if (changed) old.copy(at = 0) else fresh

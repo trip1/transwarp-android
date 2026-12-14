@@ -38,6 +38,8 @@ val coordinatorModule = module {
             get(),
             get(named(Scope.APPLICATION)),
             get(),
+            get(),
+            get(),
         )
     }
     singleOf(::AppBoostrapCoordinator)

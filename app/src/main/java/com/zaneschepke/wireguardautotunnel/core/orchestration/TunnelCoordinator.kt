@@ -3,6 +3,9 @@ package com.zaneschepke.wireguardautotunnel.core.orchestration
 import android.os.SystemClock
 import com.zaneschepke.wireguardautotunnel.util.network.GatewayWatch
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
+import com.zaneschepke.wireguardautotunnel.util.network.Workload
+import com.zaneschepke.wireguardautotunnel.domain.enums.TunnelDnsMode
+import com.zaneschepke.wireguardautotunnel.service.autotunnel.AutoTunnelStateHolder
 import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
@@ -97,6 +100,8 @@ class TunnelCoordinator(
     networkMonitor: NetworkMonitor,
     scope: CoroutineScope,
     val routing: SmartRoutes,
+    private val auto: AutoTunnelCoordinator,
+    private val autoState: AutoTunnelStateHolder,
 ) {
 
     // Invoked synchronously inside the user action's lock, so an auto tunnel action queued behind
@@ -332,7 +337,10 @@ class TunnelCoordinator(
         nebulaRenewLoop(scope)
         scope.launch {
             // Revoke trust immediately, coalesce flaps before restarting. Never promote back to Home automatically.
-            val networks = routing.network.onEach { net -> if (routing.trusted?.second != net) routing.trusted = null }
+            val networks = routing.network.onEach { net ->
+                routing.underlayChanged(net)
+                if (routing.trusted?.second != net) routing.trusted = null
+            }
             Nebula.underlayChanges(networks)
                 .collectLatest { net ->
                     tunnelMutex.withLock {
@@ -463,6 +471,33 @@ class TunnelCoordinator(
 
     suspend fun awaitReady() {
         bootstrapCoordinator.isReady.first { it }
+    }
+
+    internal suspend fun startAdaptive(first: TunnelConfig, second: TunnelConfig, work: Workload): String {
+        val session = routing.adaptive ?: return "Unknown network. Run checks again or start manually."
+        suspend fun idle(): Boolean {
+            if (!bootstrapCoordinator.isReady.value || auto.isEnabled() || autoState.active.value) return false
+            val s = getSnapshot()
+            return s.general.run { tunnelMode == TunnelMode.VPN && !isGlobalSplitTunnelEnabled && !isAlwaysOnVpnEnabled &&
+                !isMultiTunnelEnabled && !isGlobalAmneziaEnabled && !tunnelScriptingEnabled } &&
+                !s.dns.isGlobalTunnelConfigDnsEnabled && s.dns.tunnelDnsMode == TunnelDnsMode.Off &&
+                serviceManager.hasVpnPermission() && (serviceManager.hasNotificationPermission() || appStateRepository.isNotificationPermissionRequested()) &&
+                routing.trusted == null && routing.active.value == null && routing.cargoSession == null &&
+                session === routing.adaptive && routing.disconnected() && activeIds().isEmpty()
+        }
+        return session.start(tunnelMutex, first, second, work, ::idle, { t ->
+            require(tunnelRepository.getById(t.id) == t)
+            routing.choice(t.id).first()
+        }, SystemClock::elapsedRealtime) { chosen, plan ->
+            currentCoroutineContext().ensureActive()
+            // Keep the lock until the service completes, even if the user leaves Mesh.
+            withContext(NonCancellable) {
+                startTunnelInternal(chosen, TunnelActionSource.USER, adaptivePlan = plan) {
+                    check(tunnelRepository.getById(first.id) == first && tunnelRepository.getById(second.id) == second && idle())
+                    markUserOverride()
+                }
+            }
+        }
     }
 
     suspend fun startTunnel(
@@ -596,6 +631,7 @@ class TunnelCoordinator(
         ladderStep: Int = 0,
         sites: List<MeshDirectory.Site> = emptyList(),
         approval: MeshDirectory.Directory? = null,
+        adaptivePlan: SmartPlan? = null,
         beforeStart: suspend () -> Unit = {},
     ): Boolean {
         val plan = try {
@@ -606,10 +642,14 @@ class TunnelCoordinator(
             return false
         }
         // Validate consent, grants, and visited routes before tearing down a working VPN.
+        if (adaptivePlan != null && plan != adaptivePlan) return false
         beforeStart()
-        if (tunnelConfig.isNebula) return startNebula(tunnelConfig, source, plan)
+        if (tunnelConfig.isNebula) return startNebula(tunnelConfig, source, plan, adaptivePlan != null)
         // one VPN at a time
-        NebulaVpnService.active.value?.let { stopTunnelInternal(it.first, source) }
+        NebulaVpnService.active.value?.let {
+            if (adaptivePlan != null) return false
+            stopTunnelInternal(it.first, source)
+        }
 
         val snapshot = getSnapshot()
         val settings = snapshot.general
@@ -715,13 +755,14 @@ class TunnelCoordinator(
     }
 
     // ponytail: Nebula ignores the tunnel mode (always VpnService), lockdown, the ladder and live stats
-    private suspend fun startNebula(tunnelConfig: TunnelConfig, source: TunnelActionSource, plan: SmartPlan?): Boolean {
+    private suspend fun startNebula(tunnelConfig: TunnelConfig, source: TunnelActionSource, plan: SmartPlan?, adaptive: Boolean): Boolean {
         if (!serviceManager.hasVpnPermission()) {
             _errors.emit(TunnelErrorEvent.VpnPermissionDenied(tunnelConfig.id))
             return false
         }
         // one VPN at a time
         if (tunnelProvider.backendStatus.value.activeTunnels.isNotEmpty()) {
+            if (adaptive) return false
             stopActiveTunnelsInternal(source, persistLastActive = false)
         }
         // split tunneling: the same per-app lists as WireGuard (the tunnel's own, or the global tunnel's when enabled)

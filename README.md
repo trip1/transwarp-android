@@ -53,6 +53,49 @@ While Mesh is foregrounded, the last 12 recovery events show observed backend do
 on the new network. This includes idle time and stats refresh delay, not handshake duration.
 Missing observations aren't estimated. No extra polling, routing changes or MTU changes (1300).
 
+## Adaptive start (Android, opt-in)
+
+1. Use two existing enrollments on the **same trusted cluster**, one WireGuard and
+   one Nebula. For each in turn, connect manually, apply **Mesh → Smart Routing →
+   Away** without sites or failover, then use **Astrometrics → Run adaptive check**.
+   For Bulk enable the 10 MB download on **both** checks. Disconnect manually between
+   checks. Use the same physical network throughout.
+2. Fully disconnect. In the preferred first tunnel’s **Mesh → Adaptive start**,
+   select the other enrollment and workload. Verify the two identities with your
+   operator before confirming the cluster and starting. Only common hub services
+   are comparable: mesh peers, reachability and overlay addresses can differ.
+   The result names the selected profile and reason. Use the Tunnels switches for
+   manual control. No live switching, retries on refusal or background benchmarks.
+
+There is no shared enrollment CA pin in the stored profiles. Each start requires
+explicit confirmation. Both VPN-bound directories must identify the same serving
+WireGuard key, and enrolled hub names, primary hosts and WG-side DNS must match.
+Nebula reaches that DNS through the mapped lighthouse (second IPv4 octet + 1).
+These checks supplement, not replace, user verification.
+
+Current gofire eligibility: two unprofiled clients already granted LAN, no admin,
+exit or service grants, with matching nonempty LAN routes and fresh Away grants.
+`shields: true` signals directory support; all grant booleans and the expiry field
+must be present. Officer and Captain include exit, and limited profiles lack full
+LAN access. No access is added. Extra WireGuard nodes retain only their enrolled
+/32s after directory key/name/address verification, not as failover targets.
+Nebula must be a plain client with the default single allow-any inbound rule;
+group-specific rules are excluded. Certificate group membership itself is not a
+directory grant and is not exposed separately in the enrollment JSON.
+Auto Tunnel, always-on, global overrides, per-app exclusions,
+custom DNS modes, standby routing, admin and restricted profiles are not supported.
+If verification fails, refresh both grants/checks or connect manually.
+
+Checks use the same five VPN-bound HTTP gateway probes, not Nebula ICMP or the
+quality gauge. With at least two replies, cost = mean RTT + 2 × successive jitter
+(4 × for Interactive/gaming) + 5 × HTTP failure percentage points. Bulk uses higher
+measured download Mbps only with ≤5% failures. A challenger must improve by ≥20%
+**and** ≥5 ms of cost or ≥5 Mbps. Insufficient timings keep the last winner for the
+pair or the chosen first profile; missing trust/grant evidence refuses the start.
+Observations and winner are memory-only, invalidated on observable Android underlay
+change/loss or process restart. Checks last at most 15 minutes; the existing 10-minute
+routing grant limit still applies. No idle polling or MTU change (1300).
+
 ## Nebula roaming
 
 Only a confirmed Smart Routing **Home** session ranks the hub’s advertised LAN routes.

@@ -29,6 +29,7 @@ import com.zaneschepke.wireguardautotunnel.util.network.*
 import com.zaneschepke.wireguardautotunnel.util.network.Astrometrics.Counters
 import java.net.InetAddress
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 
 // Pin every socket to the matching VPN. Never fall back to the default network after a disconnect.
 private suspend fun Network.get(hub: String, path: String) = withContext(Dispatchers.IO) {
@@ -160,6 +161,51 @@ private fun Checks(state: TunnelUiState, hub: String, address: String?, mtu: Int
                     finally { busy = false }
                 }
             })
+        if (state.isRunning) {
+            var bulk by remember { mutableStateOf(false) }
+            SurfaceRow(title = "Include 10 MB adaptive download · ${if (bulk) "On" else "Off"}",
+                enabled = !busy, selected = bulk, onClick = { bulk = !bulk })
+            SurfaceRow(title = "Run adaptive check", enabled = !busy,
+                description = { DescriptionText("Away only · five HTTP probes on either protocol · memory only") },
+                onClick = {
+                    if (busy) return@SurfaceRow
+                    busy = true
+                    message = "Checking Away…"
+                    scope.launch {
+                        try {
+                            val session = requireNotNull(routing.adaptive)
+                            session.invalidate(tunnel.id)
+                            val run = requireNotNull(routing.active.value)
+                            val grant = requireNotNull(routing.choice(tunnel.id).first())
+                            require(run.first == tunnel.id && grant.mode == Mode.AWAY && !grant.failover &&
+                                run.second == routing.plan(tunnel, grant) && routing.trusted == null &&
+                                routing.cargoSession == (tunnel.id to Selection.identityOf(tunnel)))
+                            val vpn = routing.vpnFor(tunnel, hub)
+                            val at = SystemClock.elapsedRealtime()
+                            // Never compare Nebula's native ICMP burst with WireGuard HTTP.
+                            val report = withTimeout(25_000) { Astrometrics.run(null) { vpn.get(hub, it) } }
+                            val dir = requireNotNull(report.directory)
+                            require(dir.ordinary() && report.status == 200 && report.lan == true && report.exit == false)
+                            val reading = Reading.http(report.burst)
+                            val down = if (bulk && reading?.failures == 0.0) withContext(Dispatchers.IO) {
+                                runCatching { MeshDirectory.speed(hub, false, socket = vpn.socketFactory.createSocket()) }.getOrNull()
+                            } else null
+                            check(routing.vpnFor(tunnel, hub) == vpn && routing.active.value === run &&
+                                session === routing.adaptive && latest.tunnel == tunnel && latest.isRunning)
+                            check(session.record(tunnel, grant, dir, reading?.copy(download = down), at))
+                            message = report.summary(false, false) + when {
+                                reading == null -> "\nInsufficient replies. Adaptive keeps your choice."
+                                down != null -> "\nAdaptive · %.1f Mbps".format(down)
+                                bulk -> "\nNo reliable download; bulk keeps your choice."
+                                else -> "\nAdaptive check saved in memory."
+                            }
+                        } catch (_: TimeoutCancellationException) { message = "Adaptive check timed out." }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { message = "Check failed. Verify ordinary Away, grants and network, then retry." }
+                        finally { busy = false }
+                    }
+                })
+        }
         if ((MeshEnroll.expiresInDays(tunnel.quickConfig) ?: 1) < 0) DescriptionText("Credentials expired. Ask the admin for a new enrollment code.")
         if (message.isNotEmpty()) DescriptionText("Configured MTU: ${mtu ?: "automatic"}\n$message")
         if (history.isNotEmpty()) {

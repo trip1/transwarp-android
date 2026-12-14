@@ -104,7 +104,7 @@ object Astrometrics {
     }
 
     data class Report(val burst: Burst, val status: Int?, val dns: String?, val dnsMs: Long?, val wan: String?,
-        val lan: Boolean?, val exit: Boolean?, val padded: Boolean?, val services: List<String>?)
+        val lan: Boolean?, val exit: Boolean?, val padded: Boolean?, val services: List<String>?, val directory: MeshDirectory.Directory? = null)
 
     suspend fun run(ping: (suspend () -> Double?)?, get: suspend (String) -> String): Report {
         val path = "/v1/mesh/diagnostics"
@@ -140,13 +140,15 @@ object Astrometrics {
             }
         }
         val padded = if (status == 200) probe("?pad=1")?.get("padding") == JsonPrimitive("x".repeat(1152)) else null
+        var directory: MeshDirectory.Directory? = null
         val services = if (status == 403 || status == 429) null else try {
             val dir = MeshDirectory.parse(get("/v1/mesh/directory"))
+            directory = dir
             val stats = MeshBridge.parse(get("/v1/mesh/bridge"), dir)
             dir.services.map { stats.services[it.name]?.state ?: "unknown" }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         return Report(Burst(ping != null, attempts.takeIf { it.size == 5 }.orEmpty()), status, state("dns"),
             field("dns_ms")?.takeUnless { it.isString }?.longOrNull?.takeIf { it >= 0 }, state("wan"),
-            flag("lan"), flag("exit"), padded, services)
+            flag("lan"), flag("exit"), padded, services, directory)
     }
 }

@@ -92,7 +92,13 @@ object MeshDirectory {
         val sites: List<Site> = emptyList(),
         val sampledAt: Long = 0,
         val siteRates: Map<String, Pair<Long?, Long?>> = emptyMap(),
+        val expires: Long = Long.MAX_VALUE,
+        val validPolicy: Boolean = false,
     ) {
+        // currentSelf sets shields on every current hub. It signals support, not a restriction.
+        internal fun ordinary() = validPolicy && shields && selfLan && !selfExit && !selfAdmin && adminUntil == null &&
+            grants.isEmpty() && profile.isEmpty() && expires > System.currentTimeMillis()
+
         fun rates(previous: Directory?, site: Site): Pair<Long?, Long?> {
             if (previous == null || previous.sampledAt <= 0 || sampledAt - previous.sampledAt !in 1..90_000) return null to null
             val old = previous.sites.singleOrNull { it.approval == site.approval } ?: return null to null
@@ -146,6 +152,14 @@ object MeshDirectory {
             self?.get("lan") == JsonPrimitive(true), self?.get("exit") == JsonPrimitive(true),
             self?.get("routing")?.let { runCatching { Json.decodeFromString<Routing>(it.toString()) }.getOrNull() },
             sites,
+            validPolicy = self != null && "expires_at" in self && "admin_until" !in self && "profile" !in self &&
+                ("service_grants" !in self || self["service_grants"] is JsonArray) &&
+                listOf("exit", "admin", "lan", "shields", "peers").all { key ->
+                    self[key] == JsonPrimitive(true) || self[key] == JsonPrimitive(false)
+                },
+            expires = runCatching { self?.get("expires_at")?.jsonPrimitive?.contentOrNull?.let {
+                java.time.Instant.parse(it).toEpochMilli()
+            } ?: Long.MAX_VALUE }.getOrDefault(0L),
         )
     }
 
@@ -210,8 +224,8 @@ object MeshDirectory {
      * Hub speed test (Phase 37): GET /v1/mesh/speed/down?bytes=N or POST /v1/mesh/speed/up with N bytes; Mbit/s.
      * Throws "HTTP 429" when rate-limited.
      */
-    fun speed(hub: String, up: Boolean, bytes: Int = SPEED_BYTES): Double =
-        Socket().use { s ->
+    fun speed(hub: String, up: Boolean, bytes: Int = SPEED_BYTES, socket: Socket = Socket()): Double =
+        socket.use { s ->
             s.connect(InetSocketAddress(hub, PORT), 5_000)
             s.soTimeout = 30_000
             val path = if (up) "/v1/mesh/speed/up" else "/v1/mesh/speed/down?bytes=$bytes"
@@ -230,6 +244,7 @@ object MeshDirectory {
             var got = 0L
             while (true) { val n = input.read(buf); if (n < 0) break; got += n }
             val secs = (System.nanoTime() - t0) / 1e9
+            check(up || got == bytes.toLong())
             mbps(if (up) bytes.toLong() else got, secs)
         }
 

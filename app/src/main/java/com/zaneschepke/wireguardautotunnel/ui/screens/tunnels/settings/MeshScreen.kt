@@ -3,6 +3,8 @@ package com.zaneschepke.wireguardautotunnel.ui.screens.tunnels.settings
 import com.zaneschepke.wireguardautotunnel.core.orchestration.TunnelCoordinator
 import com.zaneschepke.wireguardautotunnel.domain.model.TunnelConfig
 import com.zaneschepke.wireguardautotunnel.util.network.Mode
+import com.zaneschepke.wireguardautotunnel.util.network.Workload
+import com.zaneschepke.wireguardautotunnel.domain.repository.TunnelRepository
 import com.zaneschepke.wireguardautotunnel.util.network.SmartPlan
 import com.zaneschepke.wireguardautotunnel.util.network.Selection
 import com.zaneschepke.wireguardautotunnel.util.network.siteWarnings
@@ -104,6 +106,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
     ) {
         SmartRoutingPanel(tunnel, coordinator, active, dir.takeIf { uiState.isRunning })
+        key(tunnel) { AdaptivePanel(tunnel, coordinator, uiState.isRunning) }
         key(tunnel, uiState.isRunning) { CargoPanel(tunnel, coordinator, uiState.isRunning) }
         key(tunnel) {
             AstrometricsPanel(uiState, coordinator.routing, hub, profile?.addresses ?: config?.`interface`?.address,
@@ -277,6 +280,47 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AdaptivePanel(first: TunnelConfig, coordinator: TunnelCoordinator, running: Boolean) {
+    var expanded by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    SurfaceRow(title = "Adaptive start · ${first.name} first",
+        description = { DescriptionText(message.ifEmpty { "Run an adaptive check on each Away profile, then disconnect. Use Tunnels for manual start." }) },
+        enabled = !busy && !running, onClick = { expanded = !expanded })
+    if (!expanded || running) return
+    val repository = koinInject<TunnelRepository>()
+    val profiles by repository.userTunnelsFlow.collectAsState(initial = emptyList())
+    val network by coordinator.routing.network.collectAsState(initial = coordinator.routing.current)
+    var other by remember(profiles, network) { mutableStateOf<TunnelConfig?>(null) }
+    var workload by remember { mutableStateOf<Workload?>(null) }
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        DescriptionText("Common hub services only. WireGuard and Nebula peers differ. Last winner stays unless beaten by 20% and 5 ms or 5 Mbps.")
+        val alternatives = remember(profiles) { profiles.filter { it.isNebula != first.isNebula && MeshEnroll.header(it.quickConfig, "Name") != null } }
+        if (alternatives.isEmpty()) DescriptionText("Enroll the other protocol first.")
+        for (t in alternatives) SurfaceRow(title = "${if (t.isNebula) "Nebula" else "WireGuard"} · ${t.name}",
+            enabled = !busy, selected = t == other, onClick = { other = t; message = "" })
+        for (w in Workload.entries) SurfaceRow(title = if (w == Workload.Interactive) "Interactive / gaming" else w.name,
+            enabled = !busy, selected = w == workload, onClick = { workload = w; message = "" })
+        val second = other ?: return@Column
+        val work = workload ?: return@Column
+        fun label(t: TunnelConfig) = runCatching { "${t.name} · ${Selection.identityOf(t).take(12)}" }.getOrNull()
+        val pair = remember(second) { listOfNotNull(label(first), label(second)) }
+        if (pair.size != 2) return@Column
+        SurfaceRow(title = if (busy) "Starting…" else "Confirm same trusted cluster and start",
+            description = { DescriptionText(pair.joinToString("\n") + "\nConfirm only if you verified both enrollments. One start; no automatic switching.") },
+            enabled = !busy && network != null, onClick = {
+                if (busy) return@SurfaceRow
+                busy = true
+                scope.launch {
+                    try { message = coordinator.startAdaptive(first, second, work) }
+                    finally { busy = false; other = null }
+                }
+            })
     }
 }
 
