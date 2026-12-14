@@ -9,7 +9,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AdminPanelSettings
-import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -18,6 +17,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -40,7 +40,6 @@ import com.zaneschepke.wireguardautotunnel.ui.navigation.Route
 import com.zaneschepke.wireguardautotunnel.ui.common.button.SurfaceRow
 import com.zaneschepke.wireguardautotunnel.ui.common.label.GroupLabel
 import com.zaneschepke.wireguardautotunnel.ui.common.text.DescriptionText
-import com.zaneschepke.wireguardautotunnel.util.extensions.openWebUrl
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory.PathKind
 import com.zaneschepke.wireguardautotunnel.util.network.Nebula
@@ -61,6 +60,8 @@ fun MeshScreen(viewModel: TunnelViewModel) {
     val tunnel = uiState.tunnel ?: return
     val hub = remember(tunnel) { DirectPaths.hubOf(tunnel) } ?: return
     val dir = DirectPaths.directories.collectAsState().value[tunnel.id]
+    val fresh = remember(tunnel.id, hub, dir?.services, dir?.wol, dir?.selfLan, dir?.selfAdmin,
+        dir?.grants, dir?.selfName) { mutableStateOf<MeshDirectory.Directory?>(null) }
     val direct = DirectPaths.direct.collectAsState().value[tunnel.id].orEmpty()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -101,7 +102,7 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                 DescriptionText(listOfNotNull(dir.profile.ifEmpty { "legacy" }, dir.selfIp,
                     "LAN".takeIf { dir.selfLan }, "exit".takeIf { dir.selfExit }, "peers".takeIf { profile == null && dir.selfPeers },
                     "admin".takeIf { dir.selfAdmin }, dir.adminUntil?.let { stringResource(R.string.shields_until, it) },
-                    dir.grants.joinToString(", ").ifEmpty { null }).joinToString(" · "))
+                    fresh.value?.grants?.joinToString(", ")?.ifEmpty { null }).joinToString(" · "))
                 if (dir.selfAdmin && dir.profile.isEmpty()) DescriptionText(stringResource(R.string.shields_permanent))
                 if (profile != null) DescriptionText(stringResource(R.string.shields_rules))
             }
@@ -146,20 +147,14 @@ fun MeshScreen(viewModel: TunnelViewModel) {
             description = { DescriptionText(stringResource(R.string.map_desc)) },
             onClick = { navController.push(Route.MeshMap(tunnel.id)) },
         )
-        dir?.services?.takeIf { it.isNotEmpty() }?.let { services ->
-            Column {
-                GroupLabel(stringResource(R.string.mesh_services), modifier = Modifier.padding(horizontal = 16.dp))
-                services.forEach { s ->
-                    SurfaceRow(
-                        leading = { Icon(Icons.Outlined.Link, contentDescription = null) },
-                        title = s.name,
-                        description = { DescriptionText(s.url) },
-                        onClick = { context.openWebUrl(s.url) },
-                    )
-                }
+        if (dir != null) {
+            // Overlay addresses can repeat across hubs; bind preferences to the hub key/CA too.
+            val identity = profile?.caPem ?: config?.peers?.firstOrNull()?.publicKey ?: tunnel.id.toString()
+            key(identity, fresh) {
+                BridgePanel(hub, identity, fresh)
             }
         }
-        dir?.wol?.takeIf { it.isNotEmpty() }?.let { machines ->
+        fresh.value?.takeIf { it.selfLan }?.wol?.takeIf { it.isNotEmpty() }?.let { machines ->
             Column {
                 GroupLabel(stringResource(R.string.mesh_wol), modifier = Modifier.padding(horizontal = 16.dp))
                 machines.forEach { w ->
@@ -168,7 +163,11 @@ fun MeshScreen(viewModel: TunnelViewModel) {
                         title = stringResource(R.string.mesh_wake, w.name),
                         onClick = {
                             scope.launch {
-                                val r = withContext(Dispatchers.IO) { runCatching { MeshDirectory.wake(hub, w) } }
+                                val r = withContext(Dispatchers.IO) { runCatching {
+                                    val latest = MeshDirectory.fetch(hub)
+                                    check(latest.selfLan && w in latest.wol) { context.getString(R.string.shields_unavailable) }
+                                    MeshDirectory.wake(hub, w)
+                                } }
                                 toast(r.fold({ context.getString(R.string.mesh_wake_sent, w.name) },
                                     { context.getString(R.string.mesh_failed, it.message.orEmpty()) }))
                             }

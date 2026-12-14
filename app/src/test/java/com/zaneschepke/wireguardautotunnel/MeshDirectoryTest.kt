@@ -1,6 +1,8 @@
 package com.zaneschepke.wireguardautotunnel
 
 import com.zaneschepke.wireguardautotunnel.util.network.MeshDirectory
+import com.zaneschepke.wireguardautotunnel.util.network.MeshBridge
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -51,6 +53,92 @@ class MeshDirectoryTest {
         assertEquals("10.89.200.9", d.devices[0].reachable)
         assertEquals(listOf("10.90.200.8", "fdee::8"), d.devices[1].addresses)
         assertEquals(0, MeshDirectory.parse(json).services.size)
+    }
+
+    @Test
+    fun onlyWebLinksWithAnUnambiguousHostCanLaunch() {
+        val links = listOf("https://nas.lan:8443/a?q=1", "httpx://nas", "http:opaque", "https:///missing",
+            "https://user:pass@nas", "http://nas:0", "http://nas:65536", "intent://evil", "http://nas:")
+        val entries = links.joinToString { """{"name":"nas","url":"$it"}""" }
+        assertEquals(listOf(links.first()), MeshDirectory.parse("""{"services":[$entries]}""").services.map { it.url })
+    }
+
+    @Test
+    fun bridgeOnlyReportsVisibleServicesAndAdminMetrics() {
+        val dir = MeshDirectory.parse("""{"services":[{"name":"nas","url":"https://box.lan:8443/photos"}]}""")
+        val body = """{"services":[{"name":"nas","state":"up","latency_ms":0},{"name":"hidden","state":"down"}],
+            "host":{"cpu_percent":23.5,"mem_total_bytes":9000000000,"disk_used_bytes":-1}}"""
+        val stats = MeshBridge.parse(body, dir)
+        assertEquals(setOf("nas"), stats.services.keys)
+        assertEquals("box.lan", dir.services.single().hostname)
+        assertEquals(0L, stats.services["nas"]?.latency)
+        assertEquals(null, stats.host)
+        val host = MeshBridge.parse(body, dir.copy(selfAdmin = true)).host!!
+        assertEquals(23.5, host.cpu)
+        assertEquals(9000000000L, host.memTotal)
+        assertEquals(null, host.memUsed)
+        assertEquals(null, host.diskUsed)
+    }
+
+    @Test
+    fun wakeRequiresLanAndFreshUnchangedRegistrationEvenAfterReadiness() = runBlocking {
+        val dir = MeshDirectory.parse("""{"self":{"lan":true},"services":[{"name":"A&B","url":"https://nas"}],
+            "wol":[{"name":"box"}]}""")
+        val service = dir.services.single()
+        val wol = dir.wol.single()
+        var current = dir
+        var wakes = 0
+        var response = """{"services":[{"name":"A&B","state":"up"}]}"""
+        var revoke = false
+        val client = MeshBridge("fixture", fetch = { current }, wake = { _, w -> assertEquals(wol, w); wakes++ },
+            get = { path ->
+                assertEquals("/v1/mesh/bridge?service=A%26B", path)
+                if (revoke) current = dir.copy(services = emptyList())
+                response
+            })
+        assertEquals(true, client.ready(service, null) {}) // ordinary open never depends on Bridge
+        assertEquals(0, wakes)
+        for (denied in listOf(dir.copy(selfLan = false), dir.copy(wol = emptyList()), dir.copy(services = emptyList()))) {
+            current = denied
+            assertEquals(false, client.ready(service, wol) {})
+        }
+        assertEquals(0, wakes)
+        current = dir
+        assertEquals(true, client.ready(service, wol) {})
+        assertEquals(1, wakes)
+        revoke = true
+        assertEquals(false, client.ready(service, wol) {})
+        current = dir
+        revoke = false
+        response = """{"services":[{"name":"other","state":"up"}]}"""
+        assertEquals(false, client.ready(service, wol) {})
+        response = """{"services":[{"name":"A&B","state":"down"}]}"""
+        assertEquals(null, kotlinx.coroutines.withTimeoutOrNull(100) { client.ready(service, wol) {} })
+    }
+
+    @Test
+    fun localOptionsOnlyResolveAgainstVisibleNamesOnThisHub() {
+        val dir = MeshDirectory.parse("""{"self":{"lan":true},"services":[{"name":"photos","url":"https://nas/?token=abc"}],
+            "wol":[{"name":"server"}]}""")
+        val options = MeshBridge.Options(true, "Media", MeshBridge.id("server"))
+        val saved = mapOf(MeshBridge.id("photos") to options)
+        val json = kotlinx.serialization.json.Json.encodeToString(saved)
+        assertEquals(false, listOf("photos", "https", "token", "server").any { it in json })
+        assertEquals(dir.wol.single(), options.host(dir))
+        assertEquals(null, options.host(dir.copy(selfLan = false)))
+        assertEquals(null, options.host(dir.copy(wol = emptyList())))
+        assertEquals(false, MeshBridge.id("keyA") == MeshBridge.id("keyB"))
+    }
+
+    @Test
+    fun olderHubStillOpensFreshLinksAndNeverWakesOnLoad() = runBlocking {
+        val dir = MeshDirectory.parse("""{"services":[{"name":"media","url":"https://video.lan"}]}""")
+        val client = MeshBridge("fixture", fetch = { dir }, wake = { _, _ -> error("unexpected wake") },
+            get = { path -> assertEquals("/v1/mesh/bridge", path); error("HTTP 404") })
+        val fresh = client.directory()
+        assertEquals(null, client.dashboard(fresh))
+        assertEquals(true, client.ready(fresh.services.single(), null) {})
+        assertEquals(false, client.ready(fresh.services.single().copy(url = "https://old.lan"), null) {})
     }
 
     @Test

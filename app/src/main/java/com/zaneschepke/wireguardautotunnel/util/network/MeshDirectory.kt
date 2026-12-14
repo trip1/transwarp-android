@@ -3,6 +3,7 @@ package com.zaneschepke.wireguardautotunnel.util.network
 import com.wgtunnel.parser.PeerSection
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URI
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -34,7 +35,12 @@ object MeshDirectory {
         val reachable: String get() = addresses.firstOrNull { ':' !in it } ?: addresses.firstOrNull() ?: meshIp
     }
 
-    data class Service(val name: String, val url: String, val kind: String)
+    data class Service(val name: String, val url: String, val kind: String) {
+        val hostname = runCatching { URI(url) }.getOrNull()?.takeIf {
+            it.scheme in listOf("http", "https") && it.rawUserInfo == null &&
+                (it.port == -1 || it.port in 1..65535) && it.rawAuthority?.endsWith(':') == false
+        }?.host?.removeSurrounding("[", "]")
+    }
 
     /** Phase 37: name only (MACs stay on the hub). */
     data class Wol(val name: String)
@@ -71,8 +77,9 @@ object MeshDirectory {
                 Device(d.s("name"), d.s("mesh_ip"), d.s("kind"), d["online"]?.jsonPrimitive?.booleanOrNull == true,
                     d.s("public_key"), d.s("endpoint"), addrs)
             },
-            o["services"]?.jsonArray.orEmpty().map { it.jsonObject }.filter { it.s("url").startsWith("http") }
-                .map { Service(it.s("name"), it.s("url"), it.s("kind")) },
+            o["services"]?.jsonArray.orEmpty().map { it.jsonObject }
+                .map { Service(it.s("name"), it.s("url"), it.s("kind")) }
+                .filter { it.name.isNotBlank() && it.hostname != null },
             o["wol"]?.jsonArray.orEmpty().map { it.jsonObject }.map { Wol(it.s("name")) },
             self?.get("admin") == JsonPrimitive(true),
             self?.get("shields") == JsonPrimitive(true),
